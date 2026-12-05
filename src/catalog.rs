@@ -31,7 +31,7 @@ pub struct Catalog {
 pub enum SignatureStatus {
     /// `index.json.minisig` verified against the catalog public key.
     Verified,
-    /// PEZZOTTO_LAUNCHER_UNSIGNED_CATALOG=1 was set: the signature was not checked.
+    /// SIMDAM_LAUNCHER_UNSIGNED_CATALOG=1 was set: the signature was not checked.
     Skipped,
 }
 
@@ -366,18 +366,18 @@ fn fetch_signed(url: &str) -> Result<(String, Option<String>)> {
 }
 
 fn unsigned_allowed() -> bool {
-    std::env::var_os("PEZZOTTO_LAUNCHER_UNSIGNED_CATALOG").is_some_and(|v| v == "1")
+    std::env::var_os("SIMDAM_LAUNCHER_UNSIGNED_CATALOG").is_some_and(|v| v == "1")
 }
 
 /// Check the index against its minisign signature. Fails closed: a missing signature, a
-/// different key or a modified index are all errors, unless PEZZOTTO_LAUNCHER_UNSIGNED_CATALOG=1.
-/// PEZZOTTO_LAUNCHER_CATALOG_KEY replaces the built-in public key, for a catalog you sign yourself.
+/// different key or a modified index are all errors, unless SIMDAM_LAUNCHER_UNSIGNED_CATALOG=1.
+/// SIMDAM_LAUNCHER_CATALOG_KEY replaces the built-in public key, for a catalog you sign yourself.
 fn verify(text: &str, sig: Option<&str>) -> Result<SignatureStatus> {
     if unsigned_allowed() {
         return Ok(SignatureStatus::Skipped);
     }
     let sig = sig.ok_or_else(|| anyhow!("the catalog has no signature (index.json.minisig)"))?;
-    let key_b64 = std::env::var("PEZZOTTO_LAUNCHER_CATALOG_KEY")
+    let key_b64 = std::env::var("SIMDAM_LAUNCHER_CATALOG_KEY")
         .unwrap_or_else(|_| CATALOG_PUBLIC_KEY.to_string());
     let key = minisign_verify::PublicKey::from_base64(key_b64.trim())
         .map_err(|e| anyhow!("bad catalog public key: {e}"))?;
@@ -393,7 +393,7 @@ fn parse_index(text: &str) -> Result<Catalog> {
     let cat: Catalog = serde_json::from_str(text).context("parsing catalog index")?;
     if cat.schema_version != SCHEMA_VERSION {
         bail!(
-            "catalog schema_version {} is not supported (expected {SCHEMA_VERSION}); update pezzotto.ai launcher",
+            "catalog schema_version {} is not supported (expected {SCHEMA_VERSION}); update simdam launcher",
             cat.schema_version
         );
     }

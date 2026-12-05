@@ -8,9 +8,9 @@ mod ui;
 use anyhow::{Result, anyhow, bail};
 
 const USAGE: &str = "\
-pezzotto.ai launcher: install and launch open-source applications
+simdam launcher: install and launch open-source applications
 
-usage: pezzotto-launcher [--catalog <url|index.json|catalog-dir>] [--strict] [command]
+usage: simdam-launcher [--catalog <url|index.json|catalog-dir>] [--strict] [command]
 
 commands:
   (none)          open the graphical launcher
@@ -24,14 +24,14 @@ commands:
 The remote catalog is accepted only with a valid minisign signature (index.json.minisig).
 
 environment:
-  PEZZOTTO_LAUNCHER_CATALOG            catalog source, like --catalog
-  PEZZOTTO_LAUNCHER_STRICT=1           like --strict
-  PEZZOTTO_LAUNCHER_CATALOG_KEY        minisign public key of a catalog you sign yourself
-  PEZZOTTO_LAUNCHER_UNSIGNED_CATALOG=1 skip the signature check (local testing only)";
+  SIMDAM_LAUNCHER_CATALOG            catalog source, like --catalog
+  SIMDAM_LAUNCHER_STRICT=1           like --strict
+  SIMDAM_LAUNCHER_CATALOG_KEY        minisign public key of a catalog you sign yourself
+  SIMDAM_LAUNCHER_UNSIGNED_CATALOG=1 skip the signature check (local testing only)";
 
 fn main() -> Result<()> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
-    let mut source = std::env::var("PEZZOTTO_LAUNCHER_CATALOG")
+    let mut source = std::env::var("SIMDAM_LAUNCHER_CATALOG")
         .unwrap_or_else(|_| catalog::DEFAULT_CATALOG.into());
     if let Some(pos) = args.iter().position(|a| a == "--catalog") {
         if pos + 1 >= args.len() {
@@ -57,22 +57,22 @@ fn main() -> Result<()> {
 fn gui(source: String) -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("pezzotto.ai launcher")
+            .with_title("simdam launcher")
             .with_inner_size([1100.0, 720.0])
             .with_min_inner_size([720.0, 420.0])
             .with_icon(
                 eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon-256.png"))
                     .expect("bundled icon is a valid PNG"),
             ),
-        // OpenGL works on the widest range of (older) machines; PEZZOTTO_LAUNCHER_RENDERER=wgpu opts out.
-        renderer: match std::env::var("PEZZOTTO_LAUNCHER_RENDERER").as_deref() {
+        // OpenGL works on the widest range of (older) machines; SIMDAM_LAUNCHER_RENDERER=wgpu opts out.
+        renderer: match std::env::var("SIMDAM_LAUNCHER_RENDERER").as_deref() {
             Ok("wgpu") => eframe::Renderer::Wgpu,
             _ => eframe::Renderer::Glow,
         },
         ..Default::default()
     };
     eframe::run_native(
-        "ai.pezzotto.launcher",
+        "ch.simdam.launcher",
         options,
         Box::new(move |cc| Ok(Box::new(ui::LauncherApp::new(cc, source)))),
     )
@@ -117,7 +117,7 @@ fn cli(source: &str, cmd: &str, id: Option<&str>) -> Result<()> {
                 let pezzotto = app
                     .pezzotto
                     .as_ref()
-                    .map(|p| format!("  pezzotto of {} ({})", p.of, p.grade))
+                    .map(|p| format!("  imitation of {} ({})", p.of, p.grade))
                     .unwrap_or_default();
                 println!(
                     "{state} {:32} {:14} {:18} {}{pezzotto}",
