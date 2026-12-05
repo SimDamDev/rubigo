@@ -4,7 +4,7 @@ use std::sync::OnceLock;
 fn dirs() -> &'static directories::ProjectDirs {
     static DIRS: OnceLock<directories::ProjectDirs> = OnceLock::new();
     DIRS.get_or_init(|| {
-        directories::ProjectDirs::from("ai", "pezzotto", "pezzotto-launcher")
+        directories::ProjectDirs::from("ch", "simdam", "simdam-launcher")
             .expect("no home directory")
     })
 }
