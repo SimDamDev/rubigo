@@ -18,8 +18,10 @@ pub fn cache_dir() -> &'static Path {
     dirs().cache_dir()
 }
 
-pub fn app_dir(id: &str) -> PathBuf {
-    data_dir().join("apps").join(id)
+/// Directory of an app installed by the launcher. The id comes from the catalog, so it is
+/// checked first: only ids that match the catalog schema can become a directory name.
+pub fn app_dir(id: &str) -> anyhow::Result<PathBuf> {
+    Ok(data_dir().join("apps").join(id))
 }
 
 /// Locate an executable on PATH.
@@ -38,4 +40,44 @@ pub fn which(cmd: &str) -> Option<PathBuf> {
             .map(|ext| dir.join(format!("{cmd}{ext}")))
             .find(|p| p.is_file())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Rule from the catalog schema: ^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)+$
+    #[test]
+    fn app_dir_accepts_reverse_dns_ids() {
+        for id in [
+            "org.qgis.qgis",
+            "com.getartcraft.GridCraft",
+            "io.github.a-b_c.x9",
+        ] {
+            let dir = app_dir(id).unwrap_or_else(|e| panic!("{id}: {e}"));
+            assert_eq!(dir, data_dir().join("apps").join(id));
+        }
+    }
+
+    #[test]
+    fn app_dir_refuses_ids_outside_the_schema() {
+        for id in [
+            "",
+            "qgis",
+            "..",
+            "../org.evil",
+            "org.qgis/../..",
+            "org..qgis",
+            ".org.qgis",
+            "org.qgis.",
+            "org.qgis\\..",
+            "C:\\org.evil",
+            "/etc/org.evil",
+            "org.qg is",
+            "org.qgis\n",
+            "org.qgïs",
+        ] {
+            assert!(app_dir(id).is_err(), "{id:?} must be refused");
+        }
+    }
 }
