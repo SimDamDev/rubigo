@@ -45,3 +45,6 @@ installer-mode = "currentUser"
 
 [package.metadata.packager.macos]
 minimum-system-version = "11.0"
+
+[dev-dependencies]
+tempfile = "3"

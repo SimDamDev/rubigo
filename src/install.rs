@@ -212,12 +212,7 @@ pub fn install(app: &App, inst: &Installer, report: Report) -> Result<Installed>
         InstallerKind::Download(dl) => install_download(app, dl, &mut rec, report)?,
     }
     if !inst.run.is_empty() {
-        let dir = rec
-            .dir
-            .as_deref()
-            .map(|d| d.display().to_string())
-            .unwrap_or_default();
-        rec.run = inst.run.iter().map(|a| a.replace("{dir}", &dir)).collect();
+        rec.run = expand_run(&inst.run, rec.dir.as_deref());
     }
     report(Event::Log(format!("{} installed", app.name)));
     Ok(rec)
@@ -263,6 +258,13 @@ pub fn uninstall(id: &str, rec: &Installed, report: Report) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The launch argv from a catalog `run` entry: `{dir}` becomes the install directory (or
+/// nothing when there is none). Each element stays one argument: no shell ever sees it.
+fn expand_run(run: &[String], dir: Option<&Path>) -> Vec<String> {
+    let dir = dir.map(|d| d.display().to_string()).unwrap_or_default();
+    run.iter().map(|a| a.replace("{dir}", &dir)).collect()
 }
 
 pub fn launch(rec: &Installed) -> Result<()> {
@@ -631,4 +633,179 @@ fn make_executable(path: &Path) -> Result<()> {
     }
     let _ = path;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn zip_with(entries: &[(&str, &[u8])]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let f = std::fs::File::create(dir.path().join("a.zip")).unwrap();
+        let mut w = zip::ZipWriter::new(f);
+        for (name, data) in entries {
+            w.start_file(*name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            w.write_all(data).unwrap();
+        }
+        w.finish().unwrap();
+        dir
+    }
+
+    /// A .tar.gz whose entry names are written raw, so `..` and absolute names get through.
+    fn tar_with(entries: &[(&str, tar::EntryType, &str, &[u8])]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let f = std::fs::File::create(dir.path().join("a.tar.gz")).unwrap();
+        let gz = flate2::write::GzEncoder::new(f, flate2::Compression::fast());
+        let mut b = tar::Builder::new(gz);
+        for (name, kind, link, data) in entries {
+            let mut h = tar::Header::new_gnu();
+            h.as_gnu_mut().unwrap().name[..name.len()].copy_from_slice(name.as_bytes());
+            h.set_entry_type(*kind);
+            if !link.is_empty() {
+                h.as_gnu_mut().unwrap().linkname[..link.len()].copy_from_slice(link.as_bytes());
+            }
+            h.set_mode(0o644);
+            h.set_size(data.len() as u64);
+            h.set_cksum();
+            b.append(&h, *data).unwrap();
+        }
+        b.into_inner().unwrap().finish().unwrap();
+        dir
+    }
+
+    /// Extract `archive` into `<tmp>/out/x` and return (result, tmp root). Nothing may be
+    /// written outside `x`.
+    fn extract_into(tmp: &Path, archive: &str) -> Result<()> {
+        extract(&tmp.join(archive), &tmp.join("out").join("x"))
+    }
+
+    fn outside_files(tmp: &Path) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        for p in [
+            tmp.join("evil.txt"),
+            tmp.join("out").join("evil.txt"),
+            tmp.join("abs.txt"),
+        ] {
+            if p.exists() {
+                found.push(p);
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn zip_normal_archive_extracts_and_strip_root_finds_the_folder() {
+        let t = zip_with(&[("app-1.0/app.exe", b"x"), ("app-1.0/data/a.txt", b"y")]);
+        extract_into(t.path(), "a.zip").unwrap();
+        let x = t.path().join("out").join("x");
+        assert!(x.join("app-1.0").join("app.exe").is_file());
+        assert_eq!(single_subdir(&x).unwrap(), Some(x.join("app-1.0")));
+    }
+
+    #[test]
+    fn single_subdir_is_none_with_several_entries() {
+        let t = zip_with(&[("a.exe", b"x"), ("b.txt", b"y")]);
+        extract_into(t.path(), "a.zip").unwrap();
+        assert_eq!(
+            single_subdir(&t.path().join("out").join("x")).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn zip_parent_dir_entry_stays_inside() {
+        let t = zip_with(&[("../evil.txt", b"x"), ("../../evil.txt", b"x")]);
+        let _ = extract_into(t.path(), "a.zip");
+        assert_eq!(outside_files(t.path()), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn zip_absolute_entry_stays_inside() {
+        let abs = t_abs();
+        let t = zip_with(&[(abs.as_str(), b"x")]);
+        let _ = extract_into(t.path(), "a.zip");
+        assert!(!Path::new(&abs).exists());
+    }
+
+    /// An absolute path that cannot exist yet on the test machine.
+    fn t_abs() -> String {
+        let p = std::env::temp_dir().join(format!("simdam-abs-{}.txt", std::process::id()));
+        p.display().to_string().replace('\\', "/")
+    }
+
+    #[test]
+    fn tar_parent_dir_entry_stays_inside() {
+        let t = tar_with(&[("../evil.txt", tar::EntryType::Regular, "", b"x")]);
+        let _ = extract_into(t.path(), "a.tar.gz");
+        assert_eq!(outside_files(t.path()), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn tar_absolute_entry_stays_inside() {
+        let abs = t_abs();
+        let t = tar_with(&[(abs.as_str(), tar::EntryType::Regular, "", b"x")]);
+        let _ = extract_into(t.path(), "a.tar.gz");
+        assert!(!Path::new(&abs).exists());
+    }
+
+    #[test]
+    fn tar_symlink_out_then_write_through_it_stays_inside() {
+        let t = tar_with(&[
+            ("link", tar::EntryType::Symlink, "..", b""),
+            ("link/evil.txt", tar::EntryType::Regular, "", b"x"),
+        ]);
+        let _ = extract_into(t.path(), "a.tar.gz");
+        assert_eq!(outside_files(t.path()), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn tgz_extension_is_extracted_like_tar_gz() {
+        let t = tar_with(&[("app.exe", tar::EntryType::Regular, "", b"x")]);
+        std::fs::rename(t.path().join("a.tar.gz"), t.path().join("a.tgz")).unwrap();
+        extract_into(t.path(), "a.tgz").unwrap();
+        assert!(t.path().join("out").join("x").join("app.exe").is_file());
+    }
+
+    #[test]
+    fn single_subdir_is_none_with_a_single_file() {
+        let t = zip_with(&[("app.exe", b"x")]);
+        extract_into(t.path(), "a.zip").unwrap();
+        assert_eq!(
+            single_subdir(&t.path().join("out").join("x")).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn unknown_archive_type_is_refused() {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::write(t.path().join("a.rar"), b"x").unwrap();
+        assert!(extract_into(t.path(), "a.rar").is_err());
+    }
+
+    #[test]
+    fn expand_run_replaces_dir_and_keeps_arguments_whole() {
+        let run = vec![
+            "{dir}/bin/app".to_string(),
+            "--data={dir}/data".to_string(),
+            "a b; rm -rf /".to_string(),
+        ];
+        let dir = Path::new("/opt/apps/x");
+        let argv = expand_run(&run, Some(dir));
+        assert_eq!(
+            argv,
+            vec![
+                format!("{}/bin/app", dir.display()),
+                format!("--data={}/data", dir.display()),
+                "a b; rm -rf /".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn expand_run_without_dir_leaves_empty() {
+        let argv = expand_run(&["{dir}app".to_string()], None);
+        assert_eq!(argv, vec!["app".to_string()]);
+    }
 }
