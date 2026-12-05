@@ -5,8 +5,7 @@ edition = "2024"
 rust-version = "1.95"
 description = "simdam launcher: install and launch open-source applications. Fork of pezzotto.ai launcher by Marco Montanari."
 license = "MIT"
-# TODO: GitHub mirror URL once it exists. Upstream: https://github.com/pezzottoai/launcher
-repository = "https://github.com/pezzottoai/launcher"
+repository = "https://github.com/SimDamDev/simdam-launcher"
 authors = ["pezzotto.ai contributors", "simdam launcher contributors"]
 
 [dependencies]

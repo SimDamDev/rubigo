@@ -1,6 +1,7 @@
 # Checks for pull requests (and on demand). Pushes to main and tags are built and packaged by release.yml.
 name: ci
 on:
+  push:
   pull_request:
   workflow_dispatch:
 env:
