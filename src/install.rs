@@ -250,7 +250,7 @@ pub fn uninstall(id: &str, rec: &Installed, report: Report) -> Result<()> {
             )),
         },
         InstallerKind::Download(_) => {
-            let dir = paths::app_dir(id);
+            let dir = paths::app_dir(id)?;
             if dir.exists() {
                 std::fs::remove_dir_all(&dir).with_context(|| format!("removing {}", dir.display()))?;
             }
@@ -494,7 +494,7 @@ fn install_download(app: &App, dl: &Download, rec: &mut Installed, report: Repor
         return Ok(());
     }
 
-    let final_dir = paths::app_dir(&app.id);
+    let final_dir = paths::app_dir(&app.id)?;
     let staging = final_dir.with_extension("staging");
     if staging.exists() {
         std::fs::remove_dir_all(&staging)?;
