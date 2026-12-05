@@ -376,9 +376,14 @@ fn verify(text: &str, sig: Option<&str>) -> Result<SignatureStatus> {
     if unsigned_allowed() {
         return Ok(SignatureStatus::Skipped);
     }
-    let sig = sig.ok_or_else(|| anyhow!("the catalog has no signature (index.json.minisig)"))?;
     let key_b64 = std::env::var("SIMDAM_LAUNCHER_CATALOG_KEY")
         .unwrap_or_else(|_| CATALOG_PUBLIC_KEY.to_string());
+    verify_with_key(text, sig, &key_b64)
+}
+
+/// The signature check itself, without the environment: `key_b64` is the minisign public key.
+fn verify_with_key(text: &str, sig: Option<&str>, key_b64: &str) -> Result<SignatureStatus> {
+    let sig = sig.ok_or_else(|| anyhow!("the catalog has no signature (index.json.minisig)"))?;
     let key = minisign_verify::PublicKey::from_base64(key_b64.trim())
         .map_err(|e| anyhow!("bad catalog public key: {e}"))?;
     let sig = minisign_verify::Signature::decode(sig)
@@ -428,4 +433,70 @@ fn load_dir(dir: &Path) -> Result<Catalog> {
         apps,
         signature: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const INDEX: &str = include_str!("../tests/fixtures/index.json");
+    const SIG: &str = include_str!("../tests/fixtures/index.json.minisig");
+
+    /// The base64 key line of a minisign public key file.
+    fn key(file: &str) -> &str {
+        file.lines().nth(1).unwrap().trim()
+    }
+    const KEY_A: &str = include_str!("../tests/fixtures/test-key-a.pub");
+    const KEY_B: &str = include_str!("../tests/fixtures/test-key-b.pub");
+
+    #[test]
+    fn good_signature_is_verified() {
+        let status = verify_with_key(INDEX, Some(SIG), key(KEY_A)).unwrap();
+        assert!(matches!(status, SignatureStatus::Verified));
+    }
+
+    #[test]
+    fn modified_index_is_refused() {
+        let tampered = INDEX.replace("\"apps\":[]", "\"apps\":[ ]");
+        assert_ne!(tampered, INDEX);
+        assert!(verify_with_key(&tampered, Some(SIG), key(KEY_A)).is_err());
+    }
+
+    #[test]
+    fn signature_from_another_key_is_refused() {
+        assert!(verify_with_key(INDEX, Some(SIG), key(KEY_B)).is_err());
+    }
+
+    #[test]
+    fn missing_signature_is_refused() {
+        assert!(verify_with_key(INDEX, None, key(KEY_A)).is_err());
+    }
+
+    #[test]
+    fn malformed_signature_is_refused() {
+        assert!(verify_with_key(INDEX, Some("not a minisign signature"), key(KEY_A)).is_err());
+        assert!(verify_with_key(INDEX, Some(""), key(KEY_A)).is_err());
+    }
+
+    #[test]
+    fn malformed_key_is_refused() {
+        assert!(verify_with_key(INDEX, Some(SIG), "not a key").is_err());
+    }
+
+    #[test]
+    fn built_in_key_is_a_valid_minisign_key() {
+        assert!(minisign_verify::PublicKey::from_base64(CATALOG_PUBLIC_KEY).is_ok());
+    }
+
+    #[test]
+    fn fixture_index_parses() {
+        let cat = parse_index(INDEX).unwrap();
+        assert!(cat.apps.is_empty());
+    }
+
+    #[test]
+    fn unknown_schema_version_is_refused() {
+        let v2 = INDEX.replace("\"schema_version\":1", "\"schema_version\":2");
+        assert!(parse_index(&v2).is_err());
+    }
 }
