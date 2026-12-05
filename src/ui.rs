@@ -15,7 +15,7 @@ use crate::install::{self, Db, Event};
 const ACCENT: Color32 = Color32::from_rgb(124, 92, 255);
 const GREEN: Color32 = Color32::from_rgb(46, 170, 104);
 const RED: Color32 = Color32::from_rgb(220, 72, 72);
-/// pezzotto.ai stamp red, for everything knock-off.
+/// Stamp red, for everything knock-off.
 const STAMP: Color32 = Color32::from_rgb(200, 49, 43);
 const CARD_MIN_WIDTH: f32 = 290.0;
 const CARD_HEIGHT: f32 = 156.0;
@@ -784,7 +784,7 @@ fn chip(ui: &mut egui::Ui, text: &str, color: Color32) {
         });
 }
 
-/// "PEZZOTTO · B" in stamp red, with the grade's meaning on hover.
+/// "IMITATION · B" in stamp red, with the grade's meaning on hover.
 fn grade_chip(ui: &mut egui::Ui, pz: &Pezzotto) {
     egui::Frame::new()
         .fill(STAMP.gamma_multiply(0.16))
@@ -792,7 +792,7 @@ fn grade_chip(ui: &mut egui::Ui, pz: &Pezzotto) {
         .inner_margin(egui::Margin::symmetric(8, 2))
         .show(ui, |ui| {
             ui.label(
-                RichText::new(format!("PEZZOTTO · {}", pz.grade))
+                RichText::new(format!("IMITATION · {}", pz.grade))
                     .size(11.5)
                     .strong()
                     .color(STAMP),
@@ -824,7 +824,7 @@ fn grade_badge(ui: &mut egui::Ui, grade: &str, size: f32) {
 
 /// The stall's verdict: grade, how it was reached, what the knock-off has and lacks.
 fn pezzotto_section(ui: &mut egui::Ui, pz: &Pezzotto) {
-    section_label(ui, "PEZZOTTO GRADE");
+    section_label(ui, "IMITATION GRADE");
     ui.horizontal(|ui| {
         grade_badge(ui, &pz.grade, 52.0);
         ui.add_space(4.0);
@@ -1009,7 +1009,7 @@ fn details(
                 ui.weak(&app.developer);
             }
             if let Some(pz) = &app.pezzotto {
-                ui.colored_label(STAMP, format!("a pezzotto of {}", pz.of));
+                ui.colored_label(STAMP, format!("an imitation of {}", pz.of));
             }
             if db.apps.contains_key(&app.id) {
                 ui.colored_label(GREEN, "✔ Installed");

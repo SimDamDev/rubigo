@@ -117,7 +117,7 @@ fn cli(source: &str, cmd: &str, id: Option<&str>) -> Result<()> {
                 let pezzotto = app
                     .pezzotto
                     .as_ref()
-                    .map(|p| format!("  pezzotto of {} ({})", p.of, p.grade))
+                    .map(|p| format!("  imitation of {} ({})", p.of, p.grade))
                     .unwrap_or_default();
                 println!(
                     "{state} {:32} {:14} {:18} {}{pezzotto}",
