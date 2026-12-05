@@ -473,11 +473,12 @@ fn download(res: &Resolved, dest: &Path, report: Report) -> Result<()> {
 fn install_download(app: &App, dl: &Download, rec: &mut Installed, report: Report) -> Result<()> {
     let res = resolve(dl, report)?;
     rec.version = res.version.clone();
+    let file_name = safe_file_name(&res.file_name)?;
 
     if dl.format == DownloadFormat::Installer {
         let dir = paths::cache_dir().join("downloads");
         std::fs::create_dir_all(&dir)?;
-        let file = dir.join(&res.file_name);
+        let file = dir.join(file_name);
         download(&res, &file, report)?;
         if cfg!(target_os = "macos") && res.file_name.to_lowercase().ends_with(".dmg") {
             let app_path = install_dmg(&file, report)?;
@@ -499,11 +500,11 @@ fn install_download(app: &App, dl: &Download, rec: &mut Installed, report: Repor
         std::fs::remove_dir_all(&staging)?;
     }
     std::fs::create_dir_all(&staging)?;
-    let downloaded = staging.join(&res.file_name);
+    let downloaded = staging.join(file_name);
     download(&res, &downloaded, report)?;
 
     let exe_rel: PathBuf = match dl.format {
-        DownloadFormat::Appimage | DownloadFormat::Binary => PathBuf::from(&res.file_name),
+        DownloadFormat::Appimage | DownloadFormat::Binary => PathBuf::from(file_name),
         DownloadFormat::Archive => {
             report(Event::Log(format!("Extracting {}", res.file_name)));
             report(Event::Progress(None));
@@ -521,11 +522,11 @@ fn install_download(app: &App, dl: &Download, rec: &mut Installed, report: Repor
                 std::fs::rename(entry.path(), staging.join(entry.file_name()))?;
             }
             std::fs::remove_dir_all(&out)?;
-            PathBuf::from(
+            safe_relative(
                 dl.exec
                     .as_deref()
                     .ok_or_else(|| anyhow!("archive installer needs `exec`"))?,
-            )
+            )?
         }
         DownloadFormat::Installer => unreachable!(),
     };
@@ -613,6 +614,19 @@ fn extract(archive: &Path, out: &Path) -> Result<()> {
         bail!("unsupported archive type: {name} (supported: .zip, .tar.gz)");
     }
     Ok(())
+}
+
+/// A downloaded file name, from a URL or a release asset: one plain file name, never a path.
+/// TDD stub: accepts everything until the tests below drive the real check.
+fn safe_file_name(name: &str) -> Result<&str> {
+    Ok(name)
+}
+
+/// A path inside the install directory, from the catalog (`exec`): relative, `/`-separated,
+/// with no `..`, no root and no drive.
+/// TDD stub: accepts everything until the tests below drive the real check.
+fn safe_relative(path: &str) -> Result<PathBuf> {
+    Ok(PathBuf::from(path))
 }
 
 fn single_subdir(dir: &Path) -> Result<Option<PathBuf>> {
@@ -782,6 +796,55 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         std::fs::write(t.path().join("a.rar"), b"x").unwrap();
         assert!(extract_into(t.path(), "a.rar").is_err());
+    }
+
+    #[test]
+    fn safe_relative_accepts_paths_inside() {
+        for ok in ["app.exe", "bin/app", "./bin/app", "a/b/c.exe"] {
+            assert!(safe_relative(ok).is_ok(), "{ok}");
+        }
+    }
+
+    #[test]
+    fn safe_relative_refuses_paths_outside() {
+        for bad in [
+            "",
+            "..",
+            "../app",
+            "bin/../../app",
+            "/usr/bin/sh",
+            "C:/Windows/System32/cmd.exe",
+            "C:app.exe",
+            "bin\\..\\..\\app.exe",
+            "\\\\server\\share\\app.exe",
+            "app\nexe",
+        ] {
+            assert!(safe_relative(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn safe_file_name_accepts_plain_names() {
+        for ok in ["app.AppImage", "photocraft-0.23.1-x86_64.tar.gz", "a b.zip"] {
+            assert_eq!(safe_file_name(ok).unwrap(), ok);
+        }
+    }
+
+    #[test]
+    fn safe_file_name_refuses_paths() {
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../x",
+            "a/b",
+            "..\\x.exe",
+            "C:x.exe",
+            "x.exe:ads",
+            "a\nb",
+        ] {
+            assert!(safe_file_name(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]
