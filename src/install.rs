@@ -617,15 +617,31 @@ fn extract(archive: &Path, out: &Path) -> Result<()> {
 }
 
 /// A downloaded file name, from a URL or a release asset: one plain file name, never a path.
-/// TDD stub: accepts everything until the tests below drive the real check.
 fn safe_file_name(name: &str) -> Result<&str> {
+    let bad = name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains(['/', '\\', ':'])
+        || name.chars().any(char::is_control);
+    if bad {
+        bail!("refusing the download file name {name:?}: it must be a plain file name");
+    }
     Ok(name)
 }
 
 /// A path inside the install directory, from the catalog (`exec`): relative, `/`-separated,
-/// with no `..`, no root and no drive.
-/// TDD stub: accepts everything until the tests below drive the real check.
+/// with no `..`, no root and no drive. Anything else could point outside the app directory.
 fn safe_relative(path: &str) -> Result<PathBuf> {
+    use std::path::Component;
+    let bad = path.is_empty()
+        || path.contains(['\\', ':'])
+        || path.chars().any(char::is_control)
+        || Path::new(path)
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir));
+    if bad {
+        bail!("refusing the path {path:?}: it must stay inside the install directory");
+    }
     Ok(PathBuf::from(path))
 }
 
