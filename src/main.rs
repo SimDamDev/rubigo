@@ -8,9 +8,9 @@ mod ui;
 use anyhow::{Result, anyhow, bail};
 
 const USAGE: &str = "\
-simdam launcher: install and launch open-source applications
+Rubigo: install and launch open-source applications
 
-usage: simdam-launcher [--catalog <url|index.json|catalog-dir>] [--strict] [command]
+usage: rubigo [--catalog <url|index.json|catalog-dir>] [--strict] [command]
 
 commands:
   (none)          open the graphical launcher
@@ -24,15 +24,15 @@ commands:
 The remote catalog is accepted only with a valid minisign signature (index.json.minisig).
 
 environment:
-  SIMDAM_LAUNCHER_CATALOG            catalog source, like --catalog
-  SIMDAM_LAUNCHER_STRICT=1           like --strict
-  SIMDAM_LAUNCHER_CATALOG_KEY        minisign public key of a catalog you sign yourself
-  SIMDAM_LAUNCHER_UNSIGNED_CATALOG=1 skip the signature check (local testing only)";
+  RUBIGO_CATALOG            catalog source, like --catalog
+  RUBIGO_STRICT=1           like --strict
+  RUBIGO_CATALOG_KEY        minisign public key of a catalog you sign yourself
+  RUBIGO_UNSIGNED_CATALOG=1 skip the signature check (local testing only)";
 
 fn main() -> Result<()> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
-    let mut source = std::env::var("SIMDAM_LAUNCHER_CATALOG")
-        .unwrap_or_else(|_| catalog::DEFAULT_CATALOG.into());
+    let mut source =
+        std::env::var("RUBIGO_CATALOG").unwrap_or_else(|_| catalog::DEFAULT_CATALOG.into());
     if let Some(pos) = args.iter().position(|a| a == "--catalog") {
         if pos + 1 >= args.len() {
             bail!("--catalog needs a value");
@@ -57,15 +57,15 @@ fn main() -> Result<()> {
 fn gui(source: String) -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("simdam launcher")
+            .with_title("Rubigo")
             .with_inner_size([1100.0, 720.0])
             .with_min_inner_size([720.0, 420.0])
             .with_icon(
                 eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon-256.png"))
                     .expect("bundled icon is a valid PNG"),
             ),
-        // OpenGL works on the widest range of (older) machines; SIMDAM_LAUNCHER_RENDERER=wgpu opts out.
-        renderer: match std::env::var("SIMDAM_LAUNCHER_RENDERER").as_deref() {
+        // OpenGL works on the widest range of (older) machines; RUBIGO_RENDERER=wgpu opts out.
+        renderer: match std::env::var("RUBIGO_RENDERER").as_deref() {
             Ok("wgpu") => eframe::Renderer::Wgpu,
             _ => eframe::Renderer::Glow,
         },

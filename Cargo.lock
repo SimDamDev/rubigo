@@ -3508,6 +3508,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "rubigo"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "directories",
+ "eframe",
+ "egui_extras",
+ "flate2",
+ "hex",
+ "minisign-verify",
+ "open",
+ "regex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tar",
+ "tempfile",
+ "zip",
+]
+
+[[package]]
 name = "rustc-hash"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3816,28 +3838,6 @@ checksum = "11031e251abf8611c80f460e19dbdeb54a66db918e49c65a7065b46ac7aec520"
 dependencies = [
  "rustc_version",
  "simdutf8",
-]
-
-[[package]]
-name = "simdam-launcher"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "directories",
- "eframe",
- "egui_extras",
- "flate2",
- "hex",
- "minisign-verify",
- "open",
- "regex",
- "reqwest",
- "serde",
- "serde_json",
- "sha2",
- "tar",
- "tempfile",
- "zip",
 ]
 
 [[package]]

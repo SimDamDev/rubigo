@@ -64,7 +64,7 @@ impl Db {
 
 pub fn http() -> Result<reqwest::blocking::Client> {
     Ok(reqwest::blocking::Client::builder()
-        .user_agent(concat!("simdam-launcher/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("rubigo/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(20))
         .timeout(None)
         .build()?)
@@ -72,12 +72,11 @@ pub fn http() -> Result<reqwest::blocking::Client> {
 
 static STRICT: AtomicBool = AtomicBool::new(false);
 
-/// Strict mode (`--strict` or SIMDAM_LAUNCHER_STRICT=1): only install downloads whose exact
+/// Strict mode (`--strict` or RUBIGO_STRICT=1): only install downloads whose exact
 /// file and SHA-256 are pinned in the signed catalog; never resolve "latest" at install time.
 /// Package managers (flatpak, winget, brew) are not affected: they verify their own packages.
 pub fn strict() -> bool {
-    STRICT.load(Ordering::Relaxed)
-        || std::env::var_os("SIMDAM_LAUNCHER_STRICT").is_some_and(|v| v == "1")
+    STRICT.load(Ordering::Relaxed) || std::env::var_os("RUBIGO_STRICT").is_some_and(|v| v == "1")
 }
 
 pub fn set_strict(on: bool) {
