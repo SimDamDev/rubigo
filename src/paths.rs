@@ -21,7 +21,26 @@ pub fn cache_dir() -> &'static Path {
 /// Directory of an app installed by the launcher. The id comes from the catalog, so it is
 /// checked first: only ids that match the catalog schema can become a directory name.
 pub fn app_dir(id: &str) -> anyhow::Result<PathBuf> {
+    if !is_valid_app_id(id) {
+        anyhow::bail!("invalid app id {id:?}: expected reverse-DNS like org.example.App");
+    }
     Ok(data_dir().join("apps").join(id))
+}
+
+/// `^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)+$`, the `id` pattern of the catalog schema.
+fn is_valid_app_id(id: &str) -> bool {
+    let mut labels = 0;
+    for label in id.split('.') {
+        let ok = !label.is_empty()
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+        if !ok {
+            return false;
+        }
+        labels += 1;
+    }
+    labels >= 2
 }
 
 /// Locate an executable on PATH.
