@@ -987,4 +987,23 @@ mod tests {
         assert_eq!(s.parent(), Some(apps.as_path()));
         assert_ne!(s, apps.join("org.qgis.qgis"));
     }
+
+    #[test]
+    fn staging_dir_differs_for_two_apps_of_one_publisher() {
+        let apps = Path::new("data").join("apps");
+        assert_ne!(
+            staging_dir(&apps.join("org.qgis.qgis")),
+            staging_dir(&apps.join("org.qgis.other"))
+        );
+    }
+
+    #[test]
+    fn staging_dir_can_never_be_the_dir_of_an_app() {
+        let apps = Path::new("data").join("apps");
+        for id in ["org.qgis.qgis", "org.qgis", "org.qgis.qgis.staging"] {
+            let s = staging_dir(&apps.join(id));
+            let name = s.file_name().unwrap().to_str().unwrap();
+            assert!(!paths::is_valid_app_id(name), "{name} is also an app id");
+        }
+    }
 }

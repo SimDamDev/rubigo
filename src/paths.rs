@@ -27,7 +27,7 @@ pub fn app_dir(id: &str) -> anyhow::Result<PathBuf> {
 }
 
 /// `^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)+$`, the `id` pattern of the catalog schema.
-fn is_valid_app_id(id: &str) -> bool {
+pub fn is_valid_app_id(id: &str) -> bool {
     let mut labels = 0;
     for label in id.split('.') {
         let ok = !label.is_empty()
