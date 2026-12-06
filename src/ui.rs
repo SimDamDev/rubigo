@@ -1058,12 +1058,12 @@ fn details(
 
     ui.add_space(14.0);
     section_label(ui, "LINKS");
-    ui.hyperlink_to("Website", &app.homepage);
-    ui.hyperlink_to("Source code", &app.source_code);
+    catalog_link(ui, "Website", &app.homepage);
+    catalog_link(ui, "Source code", &app.source_code);
     if let Some(pz) = &app.pezzotto {
-        ui.hyperlink_to("Entry on pezzotto.ai", pz.page());
+        catalog_link(ui, "Entry on pezzotto.ai", &pz.page());
         if let Some(original) = &pz.original {
-            ui.hyperlink_to(format!("The original: {}", pz.of), original);
+            catalog_link(ui, &format!("The original: {}", pz.of), original);
         }
     }
 
@@ -1235,5 +1235,57 @@ fn action_buttons(
         }
     } else if accent_button(ui, "Install").clicked() {
         *action = Some((app.clone(), Op::Install));
+    }
+}
+
+/// A link from the catalog. It is clickable only if it is a web address: the browser would
+/// also open `file:` paths (network shares on Windows) and hand other schemes to other apps.
+fn catalog_link(ui: &mut egui::Ui, text: &str, url: &str) {
+    if link_allowed(url) {
+        ui.hyperlink_to(text, url);
+    } else {
+        ui.label(text)
+            .on_hover_text(format!("Not opened: {url:?} is not an http(s) address"));
+    }
+}
+
+/// Parsed like the webbrowser crate parses it, so the scheme checked here is the one it sees.
+fn link_allowed(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn link_allowed_accepts_web_addresses() {
+        for url in [
+            "https://pezzotto.ai/#clone-chord",
+            "https://github.com/SimDamDev/rubigo",
+            "http://example.org/",
+            "HTTPS://Example.org/x",
+        ] {
+            assert!(link_allowed(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn link_allowed_refuses_everything_else() {
+        for url in [
+            "",
+            "file:///etc/passwd",
+            "file://///server/share/x.html",
+            "javascript:alert(1)",
+            "ms-settings:",
+            "steam://run/1",
+            "ftp://example.org/",
+            "example.org",
+            r"C:\Windows\x.html",
+            r"\\server\share\x.html",
+            "/etc/passwd",
+        ] {
+            assert!(!link_allowed(url), "{url:?} must be refused");
+        }
     }
 }
