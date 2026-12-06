@@ -649,12 +649,21 @@ fn single_subdir(dir: &Path) -> Result<Option<PathBuf>> {
 }
 
 /// Check that `exe_rel` names a file in the app directory `root`, and make it executable.
+/// Symlinks are followed, so the check is on the resolved path: it must stay inside `root`.
 fn prepare_exec(root: &Path, exe_rel: &Path) -> Result<()> {
     let exe = root.join(exe_rel);
     if !exe.is_file() {
         bail!("{} not found in the downloaded files", exe_rel.display());
     }
-    make_executable(&exe)
+    let real = exe.canonicalize()?;
+    if !real.starts_with(root.canonicalize()?) {
+        bail!(
+            "{} points outside the app directory, to {}",
+            exe_rel.display(),
+            real.display()
+        );
+    }
+    make_executable(&real)
 }
 
 fn make_executable(path: &Path) -> Result<()> {
