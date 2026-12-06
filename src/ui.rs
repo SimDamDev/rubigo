@@ -1249,8 +1249,9 @@ fn catalog_link(ui: &mut egui::Ui, text: &str, url: &str) {
     }
 }
 
-fn link_allowed(_url: &str) -> bool {
-    true
+/// Parsed like the webbrowser crate parses it, so the scheme checked here is the one it sees.
+fn link_allowed(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
 }
 
 #[cfg(test)]
