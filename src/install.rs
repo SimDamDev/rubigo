@@ -529,11 +529,7 @@ fn install_download(app: &App, dl: &Download, rec: &mut Installed, report: Repor
         }
         DownloadFormat::Installer => unreachable!(),
     };
-    let exe = staging.join(&exe_rel);
-    if !exe.is_file() {
-        bail!("{} not found in the downloaded files", exe_rel.display());
-    }
-    make_executable(&exe)?;
+    prepare_exec(&staging, &exe_rel)?;
 
     if final_dir.exists() {
         std::fs::remove_dir_all(&final_dir)?;
@@ -650,6 +646,24 @@ fn single_subdir(dir: &Path) -> Result<Option<PathBuf>> {
         [only] if only.file_type()?.is_dir() => Some(only.path()),
         _ => None,
     })
+}
+
+/// Check that `exe_rel` names a file in the app directory `root`, and make it executable.
+/// Symlinks are followed, so the check is on the resolved path: it must stay inside `root`.
+fn prepare_exec(root: &Path, exe_rel: &Path) -> Result<()> {
+    let exe = root.join(exe_rel);
+    if !exe.is_file() {
+        bail!("{} not found in the downloaded files", exe_rel.display());
+    }
+    let real = exe.canonicalize()?;
+    if !real.starts_with(root.canonicalize()?) {
+        bail!(
+            "{} points outside the app directory, to {}",
+            exe_rel.display(),
+            real.display()
+        );
+    }
+    make_executable(&real)
 }
 
 fn make_executable(path: &Path) -> Result<()> {
@@ -885,5 +899,79 @@ mod tests {
     fn expand_run_without_dir_leaves_empty() {
         let argv = expand_run(&["{dir}app".to_string()], None);
         assert_eq!(argv, vec!["app".to_string()]);
+    }
+
+    #[test]
+    fn prepare_exec_accepts_a_regular_file_inside() {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::create_dir(t.path().join("bin")).unwrap();
+        std::fs::write(t.path().join("bin").join("app"), b"x").unwrap();
+        prepare_exec(t.path(), Path::new("bin/app")).unwrap();
+    }
+
+    #[test]
+    fn prepare_exec_refuses_a_missing_file() {
+        let t = tempfile::tempdir().unwrap();
+        assert!(prepare_exec(t.path(), Path::new("app")).is_err());
+    }
+
+    #[cfg(unix)]
+    fn mode(p: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(p).unwrap().permissions().mode() & 0o777
+    }
+
+    #[cfg(unix)]
+    fn file_0644(p: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(p, b"x").unwrap();
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_exec_makes_a_regular_file_executable() {
+        let t = tempfile::tempdir().unwrap();
+        file_0644(&t.path().join("app"));
+        prepare_exec(t.path(), Path::new("app")).unwrap();
+        assert_eq!(mode(&t.path().join("app")), 0o755);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_exec_accepts_a_symlink_to_a_file_inside() {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::create_dir(t.path().join("bin")).unwrap();
+        file_0644(&t.path().join("bin").join("real"));
+        std::os::unix::fs::symlink("bin/real", t.path().join("app")).unwrap();
+        prepare_exec(t.path(), Path::new("app")).unwrap();
+        assert_eq!(mode(&t.path().join("bin").join("real")), 0o755);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_exec_refuses_a_symlink_to_a_file_outside() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("app-root");
+        std::fs::create_dir(&root).unwrap();
+        let victim = t.path().join("victim");
+        file_0644(&victim);
+        std::os::unix::fs::symlink(&victim, root.join("app")).unwrap();
+        assert!(prepare_exec(&root, Path::new("app")).is_err());
+        assert_eq!(mode(&victim), 0o644);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_exec_refuses_a_path_through_a_directory_symlink_outside() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("app-root");
+        let outside = t.path().join("outside");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        file_0644(&outside.join("app"));
+        std::os::unix::fs::symlink(&outside, root.join("bin")).unwrap();
+        assert!(prepare_exec(&root, Path::new("bin/app")).is_err());
+        assert_eq!(mode(&outside.join("app")), 0o644);
     }
 }
