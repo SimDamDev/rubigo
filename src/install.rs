@@ -902,6 +902,14 @@ mod tests {
     }
 
     #[test]
+    fn prepare_exec_accepts_a_regular_file_inside() {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::create_dir(t.path().join("bin")).unwrap();
+        std::fs::write(t.path().join("bin").join("app"), b"x").unwrap();
+        prepare_exec(t.path(), Path::new("bin/app")).unwrap();
+    }
+
+    #[test]
     fn prepare_exec_refuses_a_missing_file() {
         let t = tempfile::tempdir().unwrap();
         assert!(prepare_exec(t.path(), Path::new("app")).is_err());
