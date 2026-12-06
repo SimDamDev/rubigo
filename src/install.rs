@@ -648,9 +648,14 @@ fn single_subdir(dir: &Path) -> Result<Option<PathBuf>> {
     })
 }
 
-/// Where a download is unpacked before it replaces `final_dir`.
+/// Where a download is unpacked before it replaces `final_dir`: `.<id>.staging`, next to it
+/// (so the final rename stays on one disk). An app id never starts with a dot, so this name
+/// can be neither another app's dir nor another app's staging dir.
 fn staging_dir(final_dir: &Path) -> PathBuf {
-    final_dir.with_extension("staging")
+    let mut name = std::ffi::OsString::from(".");
+    name.push(final_dir.file_name().unwrap_or_default());
+    name.push(".staging");
+    final_dir.with_file_name(name)
 }
 
 /// Check that `exe_rel` names a file in the app directory `root`, and make it executable.
