@@ -930,4 +930,31 @@ mod tests {
         prepare_exec(t.path(), Path::new("app")).unwrap();
         assert_eq!(mode(&t.path().join("bin").join("real")), 0o755);
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_exec_refuses_a_symlink_to_a_file_outside() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("app-root");
+        std::fs::create_dir(&root).unwrap();
+        let victim = t.path().join("victim");
+        file_0644(&victim);
+        std::os::unix::fs::symlink(&victim, root.join("app")).unwrap();
+        assert!(prepare_exec(&root, Path::new("app")).is_err());
+        assert_eq!(mode(&victim), 0o644);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_exec_refuses_a_path_through_a_directory_symlink_outside() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("app-root");
+        let outside = t.path().join("outside");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        file_0644(&outside.join("app"));
+        std::os::unix::fs::symlink(&outside, root.join("bin")).unwrap();
+        assert!(prepare_exec(&root, Path::new("bin/app")).is_err());
+        assert_eq!(mode(&outside.join("app")), 0o644);
+    }
 }
