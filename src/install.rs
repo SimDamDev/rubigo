@@ -494,7 +494,7 @@ fn install_download(app: &App, dl: &Download, rec: &mut Installed, report: Repor
     }
 
     let final_dir = paths::app_dir(&app.id)?;
-    let staging = final_dir.with_extension("staging");
+    let staging = staging_dir(&final_dir);
     if staging.exists() {
         std::fs::remove_dir_all(&staging)?;
     }
@@ -646,6 +646,16 @@ fn single_subdir(dir: &Path) -> Result<Option<PathBuf>> {
         [only] if only.file_type()?.is_dir() => Some(only.path()),
         _ => None,
     })
+}
+
+/// Where a download is unpacked before it replaces `final_dir`: `.<id>.staging`, next to it
+/// (so the final rename stays on one disk). An app id never starts with a dot, so this name
+/// can be neither another app's dir nor another app's staging dir.
+fn staging_dir(final_dir: &Path) -> PathBuf {
+    let mut name = std::ffi::OsString::from(".");
+    name.push(final_dir.file_name().unwrap_or_default());
+    name.push(".staging");
+    final_dir.with_file_name(name)
 }
 
 /// Check that `exe_rel` names a file in the app directory `root`, and make it executable.
@@ -973,5 +983,32 @@ mod tests {
         std::os::unix::fs::symlink(&outside, root.join("bin")).unwrap();
         assert!(prepare_exec(&root, Path::new("bin/app")).is_err());
         assert_eq!(mode(&outside.join("app")), 0o644);
+    }
+
+    #[test]
+    fn staging_dir_is_next_to_the_app_dir() {
+        let apps = Path::new("data").join("apps");
+        let s = staging_dir(&apps.join("org.qgis.qgis"));
+        assert_eq!(s.parent(), Some(apps.as_path()));
+        assert_ne!(s, apps.join("org.qgis.qgis"));
+    }
+
+    #[test]
+    fn staging_dir_differs_for_two_apps_of_one_publisher() {
+        let apps = Path::new("data").join("apps");
+        assert_ne!(
+            staging_dir(&apps.join("org.qgis.qgis")),
+            staging_dir(&apps.join("org.qgis.other"))
+        );
+    }
+
+    #[test]
+    fn staging_dir_can_never_be_the_dir_of_an_app() {
+        let apps = Path::new("data").join("apps");
+        for id in ["org.qgis.qgis", "org.qgis", "org.qgis.qgis.staging"] {
+            let s = staging_dir(&apps.join(id));
+            let name = s.file_name().unwrap().to_str().unwrap();
+            assert!(!paths::is_valid_app_id(name), "{name} is also an app id");
+        }
     }
 }
