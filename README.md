@@ -1,16 +1,18 @@
-# simdam launcher
+# Rubigo
 
-<img src="assets/icon-256.png" alt="simdam launcher" width="128">
+<img src="assets/icon-256.png" alt="Rubigo" width="128">
 
 **Fork of [pezzotto.ai launcher](https://github.com/pezzottoai/launcher), by Marco Montanari.**
 Thank you, Marco: the launcher, its design and most of its code are his work.
 
-simdam launcher is a small cross-platform (Linux, Windows, macOS) installer and launcher for
+Rubigo is a small cross-platform (Linux, Windows, macOS) installer and launcher for
 open-source desktop applications, written in Rust with [egui](https://github.com/emilk/egui).
 You browse a curated catalog by topic, install with one click, launch, remove. No account, no
 telemetry. It works offline once the catalog is cached. The catalog puts the new wave of
 open-source clones rewritten in Rust (the ArtCraft apps, RustGIS, Chord...) next to the
 classics (GIMP, Inkscape, LibreOffice, QGIS, Blender...).
+
+*Rubigo* is Latin for rust.
 
 ## Why a fork
 
@@ -27,7 +29,7 @@ Work happens on a private Forgejo instance. This GitHub repository is a push mir
 **Current state:** the launcher still loads the pezzotto.ai catalog, signed with its key. Our
 own catalog and key come next.
 
-![simdam launcher](docs/screenshot.png)
+![Rubigo](docs/screenshot.png)
 
 Only apps that can actually be installed on your machine are listed; if some need a package
 manager you don't have (Flatpak, winget, Homebrew), the sidebar says how many more you'd get.
@@ -35,8 +37,8 @@ Ctrl+F (or `/`) searches, Esc clears the search and closes the details pane.
 
 ## Downloads
 
-Builds for every platform will be on the [releases page](https://github.com/SimDamDev/simdam-launcher/releases),
-with a rolling [nightly](https://github.com/SimDamDev/simdam-launcher/releases/tag/nightly) from `main`:
+Builds for every platform will be on the [releases page](https://github.com/SimDamDev/rubigo/releases),
+with a rolling [nightly](https://github.com/SimDamDev/rubigo/releases/tag/nightly) from `main`:
 
 | platform | files |
 |---|---|
@@ -48,7 +50,7 @@ with a rolling [nightly](https://github.com/SimDamDev/simdam-launcher/releases/t
 Each release has a `SHA256SUMS.txt`. Builds are not signed with a paid certificate yet:
 
 - macOS: the app is ad-hoc signed. The first time, open it, then go to System Settings → Privacy &
-  Security → "Open Anyway" (or run `xattr -dr com.apple.quarantine "/Applications/simdam launcher.app"`).
+  Security → "Open Anyway" (or run `xattr -dr com.apple.quarantine "/Applications/Rubigo.app"`).
 - Windows: SmartScreen asks for confirmation ("More info" → "Run anyway").
 
 ## What's in the catalog
@@ -89,37 +91,37 @@ it fails:
 
 Apps whose downloads are all pinned carry `certified: pinned` in the catalog and show
 "pinned release, checked <date>" in their details. In **strict mode** (`--strict` or
-`SIMDAM_LAUNCHER_STRICT=1`) the launcher installs only pinned downloads and never resolves
+`RUBIGO_STRICT=1`) the launcher installs only pinned downloads and never resolves
 "latest" at install time. Flatpak, winget and Homebrew installs are unaffected: those package
 managers verify their own packages.
 
-Downloaded apps go to the per-user data directory (`~/.local/share/simdam-launcher/apps/<id>` on
-Linux, `%APPDATA%\simdam\simdam-launcher\data\apps` on Windows,
-`~/Library/Application Support/ch.simdam.simdam-launcher/apps` on macOS). No admin rights are
+Downloaded apps go to the per-user data directory (`~/.local/share/rubigo/apps/<id>` on
+Linux, `%APPDATA%\simdam\rubigo\data\apps` on Windows,
+`~/Library/Application Support/ch.simdam.rubigo/apps` on macOS). No admin rights are
 needed except where winget/Homebrew/a native installer ask for them. What was installed and how
 is recorded in `installed.json` in the same directory.
 
 ## Usage
 
 ```sh
-simdam-launcher                          # GUI
-simdam-launcher list                     # apps and how they'd install here (* = installed)
-simdam-launcher install org.qgis.qgis
-simdam-launcher run org.qgis.qgis
-simdam-launcher remove org.qgis.qgis
-simdam-launcher --strict install com.getartcraft.GridCraft   # only if pinned in the catalog
-simdam-launcher --catalog ../launcher-catalog    # use a local catalog checkout (or index.json, or a URL)
+rubigo                          # GUI
+rubigo list                     # apps and how they'd install here (* = installed)
+rubigo install org.qgis.qgis
+rubigo run org.qgis.qgis
+rubigo remove org.qgis.qgis
+rubigo --strict install com.getartcraft.GridCraft   # only if pinned in the catalog
+rubigo --catalog ../launcher-catalog    # use a local catalog checkout (or index.json, or a URL)
 ```
 
 Environment:
 
-- `SIMDAM_LAUNCHER_CATALOG`: catalog URL/path (default: the published `index.json`). Local
+- `RUBIGO_CATALOG`: catalog URL/path (default: the published `index.json`). Local
   files and directories are not signature-checked; URLs are.
-- `SIMDAM_LAUNCHER_STRICT=1`: strict mode, see above.
-- `SIMDAM_LAUNCHER_CATALOG_KEY`: minisign public key (base64) for a catalog you sign yourself.
-- `SIMDAM_LAUNCHER_UNSIGNED_CATALOG=1`: skip the signature check. For local testing only; the
+- `RUBIGO_STRICT=1`: strict mode, see above.
+- `RUBIGO_CATALOG_KEY`: minisign public key (base64) for a catalog you sign yourself.
+- `RUBIGO_UNSIGNED_CATALOG=1`: skip the signature check. For local testing only; the
   window header then says "unsigned catalog".
-- `SIMDAM_LAUNCHER_RENDERER=wgpu`: use wgpu instead of the default OpenGL renderer.
+- `RUBIGO_RENDERER=wgpu`: use wgpu instead of the default OpenGL renderer.
 - `GITHUB_TOKEN`: optional, raises the GitHub API rate limit for release lookups.
 
 ## Building
@@ -158,7 +160,7 @@ To cut a release: `git tag v0.2.0 && git push origin v0.2.0`.
 ## History
 
 The launcher started as FOSS Launcher, became pezzotto.ai launcher in October 2026, and was
-forked as simdam launcher in December 2026. Each rename changed the bundle identifier, binary
+forked as Rubigo in December 2026. Each rename changed the bundle identifier, binary
 name, environment variables and per-user data directory. An older install keeps its own
 `installed.json` and is not migrated.
 

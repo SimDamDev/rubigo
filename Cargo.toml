@@ -1,12 +1,12 @@
 [package]
-name = "simdam-launcher"
+name = "rubigo"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
-description = "simdam launcher: install and launch open-source applications. Fork of pezzotto.ai launcher by Marco Montanari."
+description = "Rubigo: install and launch open-source applications. Fork of pezzotto.ai launcher by Marco Montanari."
 license = "MIT"
-repository = "https://github.com/SimDamDev/simdam-launcher"
-authors = ["pezzotto.ai contributors", "simdam launcher contributors"]
+repository = "https://github.com/SimDamDev/rubigo"
+authors = ["pezzotto.ai contributors", "Rubigo contributors"]
 
 [dependencies]
 anyhow = "1.0.104"
@@ -32,8 +32,8 @@ strip = true
 # Installers for every platform: `cargo build --release --target <triple>` then
 # `cargo packager --release --target <triple>` (see .github/workflows/release.yml).
 [package.metadata.packager]
-product-name = "simdam launcher"
-identifier = "ch.simdam.launcher"
+product-name = "Rubigo"
+identifier = "ch.simdam.rubigo"
 publisher = "simdam"
 category = "Utility"
 long-description = "Browse a curated catalog of open-source applications by topic, then install, launch and remove them with one click. Uses Flatpak, winget or Homebrew when available, or downloads official releases directly."
