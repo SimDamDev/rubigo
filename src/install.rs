@@ -494,7 +494,7 @@ fn install_download(app: &App, dl: &Download, rec: &mut Installed, report: Repor
     }
 
     let final_dir = paths::app_dir(&app.id)?;
-    let staging = final_dir.with_extension("staging");
+    let staging = staging_dir(&final_dir);
     if staging.exists() {
         std::fs::remove_dir_all(&staging)?;
     }
@@ -646,6 +646,11 @@ fn single_subdir(dir: &Path) -> Result<Option<PathBuf>> {
         [only] if only.file_type()?.is_dir() => Some(only.path()),
         _ => None,
     })
+}
+
+/// Where a download is unpacked before it replaces `final_dir`.
+fn staging_dir(final_dir: &Path) -> PathBuf {
+    final_dir.with_extension("staging")
 }
 
 /// Check that `exe_rel` names a file in the app directory `root`, and make it executable.
@@ -973,5 +978,13 @@ mod tests {
         std::os::unix::fs::symlink(&outside, root.join("bin")).unwrap();
         assert!(prepare_exec(&root, Path::new("bin/app")).is_err());
         assert_eq!(mode(&outside.join("app")), 0o644);
+    }
+
+    #[test]
+    fn staging_dir_is_next_to_the_app_dir() {
+        let apps = Path::new("data").join("apps");
+        let s = staging_dir(&apps.join("org.qgis.qgis"));
+        assert_eq!(s.parent(), Some(apps.as_path()));
+        assert_ne!(s, apps.join("org.qgis.qgis"));
     }
 }
