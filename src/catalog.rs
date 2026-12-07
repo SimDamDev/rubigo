@@ -363,10 +363,24 @@ fn fetch(url: &str) -> Result<String> {
 }
 
 /// Read `r` as UTF-8 text. Refuses more than `max` bytes, and a read that ends after `deadline`.
-fn read_capped(mut r: impl Read, _max: u64, _deadline: Instant) -> Result<String> {
-    let mut text = String::new();
-    r.read_to_string(&mut text)?;
-    Ok(text)
+fn read_capped(r: impl Read, max: u64, deadline: Instant) -> Result<String> {
+    let mut r = r.take(max + 1);
+    let mut bytes = Vec::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = r.read(&mut buf)?;
+        if Instant::now() > deadline {
+            bail!("took longer than {}s", CATALOG_DEADLINE.as_secs());
+        }
+        if n == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&buf[..n]);
+        if bytes.len() as u64 > max {
+            bail!("larger than {max} bytes");
+        }
+    }
+    Ok(String::from_utf8(bytes)?)
 }
 
 /// Fetch the index and its detached minisign signature (`<url>.minisig`). A missing signature

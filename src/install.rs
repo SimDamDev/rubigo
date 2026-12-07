@@ -74,24 +74,27 @@ pub fn http() -> Result<reqwest::blocking::Client> {
     client(IDLE)
 }
 
-fn client(_idle: Duration) -> Result<reqwest::blocking::Client> {
+fn client(idle: Duration) -> Result<reqwest::blocking::Client> {
     Ok(reqwest::blocking::Client::builder()
         .user_agent(concat!("rubigo/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(20))
-        .timeout(None)
+        .timeout(idle)
         .build()?)
 }
 
 /// Refuse a download that the server announces as larger than `max`, before reading it.
-fn check_announced(_len: Option<u64>, _max: u64) -> Result<()> {
-    Ok(())
+fn check_announced(len: Option<u64>, max: u64) -> Result<()> {
+    match len {
+        Some(len) if len > max => bail!("the server announces {len} bytes, more than {max}"),
+        _ => Ok(()),
+    }
 }
 
 /// Copy `body` to `out` and return its SHA-256 (hex). Refuses a body larger than `max`.
 fn save_body(
     body: &mut impl Read,
     out: &mut impl Write,
-    _max: u64,
+    max: u64,
     total: Option<u64>,
     report: Report,
 ) -> Result<String> {
@@ -102,6 +105,9 @@ fn save_body(
         let n = body.read(&mut buf)?;
         if n == 0 {
             break;
+        }
+        if done + n as u64 > max {
+            bail!("the file is larger than {max} bytes");
         }
         out.write_all(&buf[..n])?;
         hasher.update(&buf[..n]);
