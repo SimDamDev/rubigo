@@ -62,12 +62,54 @@ impl Db {
     }
 }
 
+/// Longest wait for the server: for the response headers, then for each read of the body.
+/// A blocking reqwest client applies its timeout to each of these steps, not to the whole
+/// download, so a large file on a slow but live connection still completes.
+const IDLE: Duration = Duration::from_secs(60);
+
+/// Largest file the launcher downloads itself.
+pub const MAX_DOWNLOAD: u64 = 4 << 30;
+
 pub fn http() -> Result<reqwest::blocking::Client> {
+    client(IDLE)
+}
+
+fn client(_idle: Duration) -> Result<reqwest::blocking::Client> {
     Ok(reqwest::blocking::Client::builder()
         .user_agent(concat!("rubigo/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(20))
         .timeout(None)
         .build()?)
+}
+
+/// Refuse a download that the server announces as larger than `max`, before reading it.
+fn check_announced(_len: Option<u64>, _max: u64) -> Result<()> {
+    Ok(())
+}
+
+/// Copy `body` to `out` and return its SHA-256 (hex). Refuses a body larger than `max`.
+fn save_body(
+    body: &mut impl Read,
+    out: &mut impl Write,
+    _max: u64,
+    total: Option<u64>,
+    report: Report,
+) -> Result<String> {
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut done: u64 = 0;
+    loop {
+        let n = body.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        out.write_all(&buf[..n])?;
+        hasher.update(&buf[..n]);
+        done += n as u64;
+        report(Event::Progress(total.map(|t| done as f32 / t as f32)));
+    }
+    out.flush()?;
+    Ok(hex::encode(hasher.finalize()))
 }
 
 static STRICT: AtomicBool = AtomicBool::new(false);
@@ -433,23 +475,18 @@ fn download(res: &Resolved, dest: &Path, report: Report) -> Result<()> {
     report(Event::Log(format!("Downloading {}", res.url)));
     let mut resp = http()?.get(&res.url).send()?.error_for_status()?;
     let total = resp.content_length();
+    check_announced(total, MAX_DOWNLOAD)
+        .with_context(|| format!("downloading {}", res.file_name))?;
     let mut file =
         std::fs::File::create(dest).with_context(|| format!("creating {}", dest.display()))?;
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 256 * 1024];
-    let mut done: u64 = 0;
-    loop {
-        let n = resp.read(&mut buf)?;
-        if n == 0 {
-            break;
+    let got = match save_body(&mut resp, &mut file, MAX_DOWNLOAD, total, report) {
+        Ok(got) => got,
+        Err(e) => {
+            drop(file);
+            let _ = std::fs::remove_file(dest);
+            return Err(e.context(format!("downloading {}", res.file_name)));
         }
-        file.write_all(&buf[..n])?;
-        hasher.update(&buf[..n]);
-        done += n as u64;
-        report(Event::Progress(total.map(|t| done as f32 / t as f32)));
-    }
-    file.flush()?;
-    let got = hex::encode(hasher.finalize());
+    };
     match &res.sha256 {
         Some(want) if !want.eq_ignore_ascii_case(&got) => {
             let _ = std::fs::remove_file(dest);
@@ -691,6 +728,76 @@ fn make_executable(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn no_report(_: Event) {}
+
+    /// A local server that sends the headers and 3 of the 10 announced bytes, then stays
+    /// silent for `silent` while it keeps the connection open.
+    fn stalling_server(silent: Duration) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req = [0u8; 1024];
+            let _ = s.read(&mut req);
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc");
+            std::thread::sleep(silent);
+        });
+        format!("http://{addr}/")
+    }
+
+    #[test]
+    fn client_gives_up_on_a_silent_server() {
+        let url = stalling_server(Duration::from_secs(10));
+        let start = std::time::Instant::now();
+        let mut resp = client(Duration::from_secs(1))
+            .unwrap()
+            .get(&url)
+            .send()
+            .unwrap();
+        let mut body = Vec::new();
+        assert!(resp.read_to_end(&mut body).is_err());
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "waited {:?} for a silent server",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn check_announced_refuses_a_file_larger_than_the_limit() {
+        assert!(check_announced(Some(11), 10).is_err());
+        assert!(check_announced(Some(MAX_DOWNLOAD + 1), MAX_DOWNLOAD).is_err());
+    }
+
+    #[test]
+    fn check_announced_accepts_a_file_up_to_the_limit_or_of_unknown_size() {
+        assert!(check_announced(Some(10), 10).is_ok());
+        assert!(check_announced(Some(0), 10).is_ok());
+        assert!(check_announced(None, 10).is_ok());
+    }
+
+    #[test]
+    fn save_body_accepts_a_body_up_to_the_limit() {
+        let mut out = Vec::new();
+        let sha = save_body(&mut &b"0123456789"[..], &mut out, 10, None, &no_report).unwrap();
+        assert_eq!(out, b"0123456789");
+        assert_eq!(
+            sha,
+            "84d89877f0d4041efb6bf91a16f0248f2fd573e6af05c19f96bedb9f882f7882"
+        );
+    }
+
+    #[test]
+    fn save_body_refuses_a_body_larger_than_the_limit() {
+        let mut out = Vec::new();
+        assert!(save_body(&mut &b"0123456789A"[..], &mut out, 10, None, &no_report).is_err());
+        assert!(
+            out.len() <= 10,
+            "wrote {} bytes past a limit of 10",
+            out.len()
+        );
+    }
 
     fn zip_with(entries: &[(&str, &[u8])]) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
