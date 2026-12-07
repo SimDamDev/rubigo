@@ -805,6 +805,31 @@ mod tests {
         );
     }
 
+    #[test]
+    fn save_body_counts_every_chunk_against_the_limit() {
+        let mut body = (&b"01234"[..]).chain(&b"56789A"[..]);
+        let mut out = Vec::new();
+        assert!(save_body(&mut body, &mut out, 10, None, &no_report).is_err());
+        assert!(
+            out.len() <= 10,
+            "wrote {} bytes past a limit of 10",
+            out.len()
+        );
+    }
+
+    #[test]
+    fn save_body_reports_progress_up_to_one() {
+        let seen = Mutex::new(Vec::new());
+        let report = |e: Event| {
+            if let Event::Progress(p) = e {
+                seen.lock().unwrap().push(p);
+            }
+        };
+        let mut body = (&b"01234"[..]).chain(&b"56789"[..]);
+        save_body(&mut body, &mut Vec::new(), 10, Some(10), &report).unwrap();
+        assert_eq!(*seen.lock().unwrap(), [Some(0.5), Some(1.0)]);
+    }
+
     fn zip_with(entries: &[(&str, &[u8])]) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         let f = std::fs::File::create(dir.path().join("a.zip")).unwrap();
