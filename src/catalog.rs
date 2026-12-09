@@ -1,6 +1,8 @@
 //! Catalog data model (mirrors `schema/app.schema.json` in the catalog repo) and loading.
 
+use std::io::Read;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -345,12 +347,40 @@ pub fn load(source: &str) -> Result<(Catalog, Option<String>)> {
     }
 }
 
+/// Largest catalog index (or signature) the launcher reads. The pezzotto.ai index is about
+/// 90 KB (measured 07.12.2026).
+pub const MAX_CATALOG: u64 = 16 << 20;
+/// Longest time to read one catalog file, from the request to the last byte.
+const CATALOG_DEADLINE: Duration = Duration::from_secs(60);
+
 fn fetch(url: &str) -> Result<String> {
+    let deadline = Instant::now() + CATALOG_DEADLINE;
     let resp = crate::install::http()?
         .get(url)
         .send()?
         .error_for_status()?;
-    Ok(resp.text()?)
+    read_capped(resp, MAX_CATALOG, deadline).with_context(|| format!("reading {url}"))
+}
+
+/// Read `r` as UTF-8 text. Refuses more than `max` bytes, and a read that ends after `deadline`.
+fn read_capped(r: impl Read, max: u64, deadline: Instant) -> Result<String> {
+    let mut r = r.take(max + 1);
+    let mut bytes = Vec::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = r.read(&mut buf)?;
+        if Instant::now() > deadline {
+            bail!("took longer than {}s", CATALOG_DEADLINE.as_secs());
+        }
+        if n == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&buf[..n]);
+        if bytes.len() as u64 > max {
+            bail!("larger than {max} bytes");
+        }
+    }
+    Ok(String::from_utf8(bytes)?)
 }
 
 /// Fetch the index and its detached minisign signature (`<url>.minisig`). A missing signature
@@ -438,6 +468,31 @@ fn load_dir(dir: &Path) -> Result<Catalog> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn later() -> Instant {
+        Instant::now() + Duration::from_secs(60)
+    }
+
+    #[test]
+    fn read_capped_accepts_text_up_to_the_limit() {
+        assert_eq!(
+            read_capped(&b"0123456789"[..], 10, later()).unwrap(),
+            "0123456789"
+        );
+    }
+
+    #[test]
+    fn read_capped_refuses_text_larger_than_the_limit() {
+        assert!(read_capped(&b"0123456789A"[..], 10, later()).is_err());
+        let big = vec![b'x'; MAX_CATALOG as usize + 1];
+        assert!(read_capped(&big[..], MAX_CATALOG, later()).is_err());
+    }
+
+    #[test]
+    fn read_capped_refuses_a_read_that_ends_after_the_deadline() {
+        let past = Instant::now() - Duration::from_secs(1);
+        assert!(read_capped(&b"{}"[..], 10, past).is_err());
+    }
 
     const INDEX: &str = include_str!("../tests/fixtures/index.json");
     const SIG: &str = include_str!("../tests/fixtures/index.json.minisig");
