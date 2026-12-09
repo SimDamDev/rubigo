@@ -93,13 +93,13 @@ fn client(idle: Duration) -> Result<reqwest::blocking::Client> {
 }
 
 /// A file the launcher downloads itself must come over https.
-fn download_url_allowed(_url: &str) -> bool {
-    true
+fn download_url_allowed(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|u| u.scheme() == "https")
 }
 
 /// A redirect may not leave https: that would let anyone on the network change the file.
-fn redirect_allowed(_from: &reqwest::Url, _to: &reqwest::Url) -> bool {
-    true
+fn redirect_allowed(from: &reqwest::Url, to: &reqwest::Url) -> bool {
+    from.scheme() != "https" || to.scheme() == "https"
 }
 
 /// Refuse a download that the server announces as larger than `max`, before reading it.
@@ -419,8 +419,8 @@ fn resolve(dl: &Download, report: Report) -> Result<Resolved> {
         if !download_url_allowed(url) {
             bail!("the catalog pins {url:?}, which is not an https address");
         }
-        if strict() && dl.sha256.is_none() {
-            bail!("strict mode: the catalog pins this download without a SHA-256");
+        if dl.sha256.is_none() {
+            bail!("the catalog pins {url:?} without a SHA-256, so the file cannot be checked");
         }
         let file_name = url
             .rsplit('/')
