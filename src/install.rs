@@ -817,6 +817,54 @@ mod tests {
         ));
     }
 
+    /// A local server: `/loop` redirects to itself, `/a` redirects to `/b`, `/b` answers "ok".
+    fn redirecting_server() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for s in listener.incoming() {
+                let mut s = s.unwrap();
+                let mut req = [0u8; 2048];
+                let n = s.read(&mut req).unwrap_or(0);
+                let line = String::from_utf8_lossy(&req[..n]);
+                let path = line.split_whitespace().nth(1).unwrap_or("").to_string();
+                let resp = match path.as_str() {
+                    "/b" => "HTTP/1.1 200 OK
+Content-Length: 2
+Connection: close
+
+ok"
+                    .to_string(),
+                    "/a" => "HTTP/1.1 302 Found
+Location: /b
+Content-Length: 0
+Connection: close
+
+"
+                    .to_string(),
+                    _ => "HTTP/1.1 302 Found
+Location: /loop
+Content-Length: 0
+Connection: close
+
+"
+                    .to_string(),
+                };
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[test]
+    fn client_follows_a_redirect_and_stops_a_redirect_loop() {
+        let base = redirecting_server();
+        let c = client(Duration::from_secs(5)).unwrap();
+        let body = c.get(format!("{base}/a")).send().unwrap().text().unwrap();
+        assert_eq!(body, "ok");
+        assert!(c.get(format!("{base}/loop")).send().is_err());
+    }
+
     #[test]
     fn resolve_accepts_a_pinned_https_url_with_its_sha256() {
         let res = resolve(
