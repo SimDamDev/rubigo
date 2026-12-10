@@ -79,7 +79,27 @@ fn client(idle: Duration) -> Result<reqwest::blocking::Client> {
         .user_agent(concat!("rubigo/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(20))
         .timeout(idle)
+        .redirect(reqwest::redirect::Policy::custom(|a| {
+            let from = a.previous().last().cloned();
+            if a.previous().len() > 10 {
+                a.error("too many redirects")
+            } else if from.is_some_and(|from| !redirect_allowed(&from, a.url())) {
+                a.error("redirect from https to an address that is not https")
+            } else {
+                a.follow()
+            }
+        }))
         .build()?)
+}
+
+/// A file the launcher downloads itself must come over https.
+fn download_url_allowed(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|u| u.scheme() == "https")
+}
+
+/// A redirect may not leave https: that would let anyone on the network change the file.
+fn redirect_allowed(from: &reqwest::Url, to: &reqwest::Url) -> bool {
+    from.scheme() != "https" || to.scheme() == "https"
 }
 
 /// Refuse a download that the server announces as larger than `max`, before reading it.
@@ -396,8 +416,11 @@ struct Resolved {
 
 fn resolve(dl: &Download, report: Report) -> Result<Resolved> {
     if let Some(url) = &dl.url {
-        if strict() && dl.sha256.is_none() {
-            bail!("strict mode: the catalog pins this download without a SHA-256");
+        if !download_url_allowed(url) {
+            bail!("the catalog pins {url:?}, which is not an https address");
+        }
+        if dl.sha256.is_none() {
+            bail!("the catalog pins {url:?} without a SHA-256, so the file cannot be checked");
         }
         let file_name = url
             .rsplit('/')
@@ -465,6 +488,12 @@ fn resolve(dl: &Download, report: Report) -> Result<Resolved> {
                 gh.asset
             )
         })?;
+    if !download_url_allowed(&asset.browser_download_url) {
+        bail!(
+            "GitHub gives {:?}, which is not an https address",
+            asset.browser_download_url
+        );
+    }
     Ok(Resolved {
         url: asset.browser_download_url,
         file_name: asset.name,
@@ -736,6 +765,141 @@ mod tests {
     use super::*;
 
     fn no_report(_: Event) {}
+
+    fn pinned(url: &str, sha256: Option<&str>) -> Download {
+        Download {
+            format: DownloadFormat::Binary,
+            url: Some(url.into()),
+            sha256: sha256.map(str::to_string),
+            version: Some("1.0".into()),
+            github: None,
+            exec: None,
+            strip_root: true,
+        }
+    }
+
+    const SHA: &str = "84d89877f0d4041efb6bf91a16f0248f2fd573e6af05c19f96bedb9f882f7882";
+
+    #[test]
+    fn download_url_allowed_accepts_https() {
+        assert!(download_url_allowed("https://example.org/app.AppImage"));
+        assert!(download_url_allowed("HTTPS://example.org/app.zip"));
+    }
+
+    #[test]
+    fn download_url_allowed_refuses_everything_else() {
+        for url in [
+            "",
+            "http://example.org/app.AppImage",
+            "ftp://example.org/app.zip",
+            "file:///etc/passwd",
+            "example.org/app.zip",
+            "/tmp/app.zip",
+        ] {
+            assert!(!download_url_allowed(url), "{url:?} must be refused");
+        }
+    }
+
+    #[test]
+    fn redirect_allowed_refuses_leaving_https() {
+        let u = |s: &str| reqwest::Url::parse(s).unwrap();
+        assert!(!redirect_allowed(
+            &u("https://a.org/x"),
+            &u("http://b.org/x")
+        ));
+        assert!(redirect_allowed(
+            &u("https://a.org/x"),
+            &u("https://b.org/x")
+        ));
+        assert!(redirect_allowed(
+            &u("http://a.org/x"),
+            &u("https://b.org/x")
+        ));
+    }
+
+    /// A local server: `/loop` redirects to itself, `/a` redirects to `/b`, `/b` answers "ok".
+    fn redirecting_server() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for s in listener.incoming() {
+                let mut s = s.unwrap();
+                let mut req = [0u8; 2048];
+                let n = s.read(&mut req).unwrap_or(0);
+                let line = String::from_utf8_lossy(&req[..n]);
+                let path = line.split_whitespace().nth(1).unwrap_or("").to_string();
+                let resp = match path.as_str() {
+                    "/b" => "HTTP/1.1 200 OK
+Content-Length: 2
+Connection: close
+
+ok"
+                    .to_string(),
+                    "/a" => "HTTP/1.1 302 Found
+Location: /b
+Content-Length: 0
+Connection: close
+
+"
+                    .to_string(),
+                    _ => "HTTP/1.1 302 Found
+Location: /loop
+Content-Length: 0
+Connection: close
+
+"
+                    .to_string(),
+                };
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[test]
+    fn client_follows_a_redirect_and_stops_a_redirect_loop() {
+        let base = redirecting_server();
+        let c = client(Duration::from_secs(5)).unwrap();
+        let body = c.get(format!("{base}/a")).send().unwrap().text().unwrap();
+        assert_eq!(body, "ok");
+        assert!(c.get(format!("{base}/loop")).send().is_err());
+    }
+
+    #[test]
+    fn resolve_accepts_a_pinned_https_url_with_its_sha256() {
+        let res = resolve(
+            &pinned("https://example.org/dl/app.AppImage?x=1", Some(SHA)),
+            &no_report,
+        )
+        .unwrap();
+        assert_eq!(res.url, "https://example.org/dl/app.AppImage?x=1");
+        assert_eq!(res.file_name, "app.AppImage");
+        assert_eq!(res.sha256.as_deref(), Some(SHA));
+        assert!(res.pinned);
+    }
+
+    #[test]
+    fn resolve_refuses_a_pinned_http_url() {
+        assert!(
+            resolve(
+                &pinned("http://example.org/app.AppImage", Some(SHA)),
+                &no_report
+            )
+            .is_err()
+        );
+    }
+
+    /// Decision of Simon, 10.12.2026 (#28): refused also outside strict mode.
+    #[test]
+    fn resolve_refuses_a_pinned_url_without_sha256() {
+        assert!(
+            resolve(
+                &pinned("https://example.org/app.AppImage", None),
+                &no_report
+            )
+            .is_err()
+        );
+    }
 
     /// A local server that sends the headers and 3 of the 10 announced bytes, then stays
     /// silent for `silent` while it keeps the connection open.

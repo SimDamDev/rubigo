@@ -87,7 +87,7 @@ it fails:
 | `flatpak` | `flatpak install --user` from Flathub (Flathub remote is added per-user if missing) |
 | `winget` | `winget install --id … --exact --silent` |
 | `homebrew` | `brew install [--cask]` |
-| `download` | fetched by the launcher itself: the exact file and SHA-256 pinned in the signed catalog, or else the latest GitHub release (checked only against GitHub's own digest); then AppImage/binary made executable, `.zip`/`.tar.gz` extracted, or native installer opened |
+| `download` | fetched by the launcher itself, over https only: the exact file and SHA-256 pinned in the signed catalog, or else the latest GitHub release (checked only against GitHub's own digest); then AppImage/binary made executable, `.zip`/`.tar.gz` extracted, or native installer opened |
 
 Apps whose downloads are all pinned carry `certified: pinned` in the catalog and show
 "pinned release, checked <date>" in their details. In **strict mode** (`--strict` or
