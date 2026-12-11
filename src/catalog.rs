@@ -312,28 +312,23 @@ pub fn load(source: &str) -> Result<(Catalog, Option<String>)> {
     if source.starts_with("http://") || source.starts_with("https://") {
         let cache = paths::cache_dir().join("index.json");
         let cache_sig = paths::cache_dir().join("index.json.minisig");
-        match fetch_signed(source) {
-            Ok((text, sig)) => {
-                let status = verify(&text, sig.as_deref())?;
-                let mut cat = parse_index(&text)?;
-                cat.signature = Some(status);
-                let _ = std::fs::create_dir_all(paths::cache_dir());
-                let _ = std::fs::write(&cache, &text);
-                let _ = match &sig {
-                    Some(s) => std::fs::write(&cache_sig, s),
-                    None => std::fs::remove_file(&cache_sig),
-                };
+        let fetched = fetch_signed(source);
+        let cached = std::fs::read_to_string(&cache)
+            .ok()
+            .map(|text| (text, std::fs::read_to_string(&cache_sig).ok()));
+        match pick(&fetched, cached, verify)? {
+            Picked::Fetched(cat) => {
+                if let Ok((text, sig)) = &fetched {
+                    let _ = std::fs::create_dir_all(paths::cache_dir());
+                    let _ = std::fs::write(&cache, text);
+                    let _ = match sig {
+                        Some(s) => std::fs::write(&cache_sig, s),
+                        None => std::fs::remove_file(&cache_sig),
+                    };
+                }
                 Ok((cat, None))
             }
-            Err(e) => {
-                let text = std::fs::read_to_string(&cache)
-                    .with_context(|| format!("cannot fetch catalog ({e:#}) and no cached copy"))?;
-                let sig = std::fs::read_to_string(&cache_sig).ok();
-                let status = verify(&text, sig.as_deref()).context("cached catalog")?;
-                let mut cat = parse_index(&text)?;
-                cat.signature = Some(status);
-                Ok((cat, Some(format!("{e:#}"))))
-            }
+            Picked::Cached(cat, why) => Ok((cat, Some(why))),
         }
     } else {
         let path = Path::new(source);
@@ -352,6 +347,83 @@ pub fn load(source: &str) -> Result<(Catalog, Option<String>)> {
 pub const MAX_CATALOG: u64 = 16 << 20;
 /// Longest time to read one catalog file, from the request to the last byte.
 const CATALOG_DEADLINE: Duration = Duration::from_secs(60);
+
+/// Which index to use after a fetch.
+enum Picked {
+    /// The fetched index: use it and store it in the cache.
+    Fetched(Catalog),
+    /// The cached index, and why the fetched one is not used.
+    Cached(Catalog, String),
+}
+
+/// Choose between the fetched index and the cached one (text and signature). A fetched index
+/// that does not verify is an error. When the fetch failed, the cache is used.
+fn pick(
+    fetched: &Result<(String, Option<String>)>,
+    cached: Option<(String, Option<String>)>,
+    verify: impl Fn(&str, Option<&str>) -> Result<SignatureStatus>,
+) -> Result<Picked> {
+    match fetched {
+        Ok((text, sig)) => {
+            let status = verify(text, sig.as_deref())?;
+            let mut cat = parse_index(text)?;
+            cat.signature = Some(status);
+            // Only a cache that still verifies is a reference: after a key change, it is not.
+            let reference = cached.and_then(|(text, sig)| {
+                let status = verify(&text, sig.as_deref()).ok()?;
+                let mut cat = parse_index(&text).ok()?;
+                cat.signature = Some(status);
+                Some(cat)
+            });
+            match reference {
+                Some(old) if older(cat.generated.as_deref(), old.generated.as_deref()) => {
+                    let why = format!(
+                        "the catalog served is older (generated {}) than the cached one \
+                         (generated {}); keeping the cached one",
+                        cat.generated.as_deref().unwrap_or("?"),
+                        old.generated.as_deref().unwrap_or("?"),
+                    );
+                    Ok(Picked::Cached(old, why))
+                }
+                _ => Ok(Picked::Fetched(cat)),
+            }
+        }
+        Err(e) => {
+            let (text, sig) =
+                cached.ok_or_else(|| anyhow!("cannot fetch catalog ({e:#}) and no cached copy"))?;
+            let status = verify(&text, sig.as_deref()).context("cached catalog")?;
+            let mut cat = parse_index(&text)?;
+            cat.signature = Some(status);
+            Ok(Picked::Cached(cat, format!("{e:#}")))
+        }
+    }
+}
+
+/// True when an index generated at `new` must not replace one generated at `cached`. Dates
+/// are `generated` fields, `YYYY-MM-DDTHH:MM:SSZ` (UTC) as build_index.py writes them.
+fn older(new: Option<&str>, cached: Option<&str>) -> bool {
+    match (
+        new.filter(|d| is_timestamp(d)),
+        cached.filter(|d| is_timestamp(d)),
+    ) {
+        (_, None) => false,
+        (None, Some(_)) => true,
+        // Same fixed-width format: the text order is the time order.
+        (Some(new), Some(cached)) => new < cached,
+    }
+}
+
+/// `YYYY-MM-DDTHH:MM:SSZ`.
+fn is_timestamp(d: &str) -> bool {
+    d.len() == 20
+        && d.bytes().enumerate().all(|(i, b)| match i {
+            4 | 7 => b == b'-',
+            10 => b == b'T',
+            13 | 16 => b == b':',
+            19 => b == b'Z',
+            _ => b.is_ascii_digit(),
+        })
+}
 
 fn fetch(url: &str) -> Result<String> {
     let deadline = Instant::now() + CATALOG_DEADLINE;
@@ -468,6 +540,119 @@ fn load_dir(dir: &Path) -> Result<Catalog> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn index(generated: Option<&str>) -> String {
+        let g = generated.map_or("null".to_string(), |g| format!("{g:?}"));
+        format!(r#"{{"schema_version":1,"generated":{g},"topics":[],"apps":[]}}"#)
+    }
+
+    /// Stands for the signature check: "good" verifies, anything else does not.
+    fn check(_: &str, sig: Option<&str>) -> Result<SignatureStatus> {
+        match sig {
+            Some("good") => Ok(SignatureStatus::Verified),
+            _ => bail!("bad signature"),
+        }
+    }
+
+    fn fetched(generated: Option<&str>) -> Result<(String, Option<String>)> {
+        Ok((index(generated), Some("good".into())))
+    }
+
+    fn cached(generated: Option<&str>) -> Option<(String, Option<String>)> {
+        Some((index(generated), Some("good".into())))
+    }
+
+    const OLD: &str = "2026-11-02T12:03:20Z";
+    const NEW: &str = "2026-12-11T08:00:00Z";
+
+    #[test]
+    fn pick_refuses_an_index_older_than_the_cache_and_keeps_the_cache() {
+        match pick(&fetched(Some(OLD)), cached(Some(NEW)), check).unwrap() {
+            Picked::Cached(cat, why) => {
+                assert_eq!(cat.generated.as_deref(), Some(NEW));
+                assert!(why.contains("older"), "{why}");
+            }
+            Picked::Fetched(_) => panic!("an older index replaced the cache"),
+        }
+    }
+
+    #[test]
+    fn pick_refuses_an_undated_index_when_the_cache_is_dated() {
+        assert!(matches!(
+            pick(&fetched(None), cached(Some(NEW)), check).unwrap(),
+            Picked::Cached(..)
+        ));
+    }
+
+    #[test]
+    fn pick_accepts_a_newer_or_same_index() {
+        for g in [NEW, OLD] {
+            match pick(&fetched(Some(g)), cached(Some(OLD)), check).unwrap() {
+                Picked::Fetched(cat) => assert_eq!(cat.generated.as_deref(), Some(g)),
+                Picked::Cached(_, why) => panic!("{g}: {why}"),
+            }
+        }
+    }
+
+    #[test]
+    fn pick_accepts_any_index_on_first_load() {
+        for g in [Some(OLD), None] {
+            assert!(matches!(
+                pick(&fetched(g), None, check).unwrap(),
+                Picked::Fetched(_)
+            ));
+        }
+    }
+
+    /// A cache signed with another key (after a key change) is not a reference.
+    #[test]
+    fn pick_ignores_a_cache_that_does_not_verify() {
+        let cache = Some((index(Some(NEW)), Some("other key".into())));
+        assert!(matches!(
+            pick(&fetched(Some(OLD)), cache, check).unwrap(),
+            Picked::Fetched(_)
+        ));
+    }
+
+    #[test]
+    fn pick_refuses_a_fetched_index_that_does_not_verify() {
+        let bad = Ok((index(Some(NEW)), Some("other key".into())));
+        assert!(pick(&bad, cached(Some(OLD)), check).is_err());
+    }
+
+    #[test]
+    fn pick_uses_the_cache_when_the_fetch_fails() {
+        match pick(&Err(anyhow!("offline")), cached(Some(OLD)), check).unwrap() {
+            Picked::Cached(cat, why) => {
+                assert_eq!(cat.generated.as_deref(), Some(OLD));
+                assert!(why.contains("offline"), "{why}");
+            }
+            Picked::Fetched(_) => panic!("nothing was fetched"),
+        }
+        assert!(pick(&Err(anyhow!("offline")), None, check).is_err());
+    }
+
+    #[test]
+    fn older_compares_generated_dates() {
+        assert!(older(Some(OLD), Some(NEW)));
+        assert!(!older(Some(NEW), Some(OLD)));
+        assert!(!older(Some(NEW), Some(NEW)));
+        assert!(older(Some("2026-12-11T07:59:59Z"), Some(NEW)));
+    }
+
+    #[test]
+    fn older_treats_a_missing_or_malformed_date() {
+        // No reference in the cache: anything is accepted.
+        assert!(!older(None, None));
+        assert!(!older(Some(OLD), None));
+        assert!(!older(Some(OLD), Some("garbage")));
+        // A dated cache: an index without a valid date may not replace it.
+        assert!(older(None, Some(NEW)));
+        assert!(older(Some("garbage"), Some(NEW)));
+        assert!(older(Some("9999-99-99"), Some(NEW)));
+        assert!(older(Some("2026-12-11 08:00:00Z"), Some(NEW)));
+        assert!(older(Some("2026-12-11T08:00:00+01:00"), Some(NEW)));
+    }
 
     fn later() -> Instant {
         Instant::now() + Duration::from_secs(60)
