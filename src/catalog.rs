@@ -401,8 +401,28 @@ fn pick(
 
 /// True when an index generated at `new` must not replace one generated at `cached`. Dates
 /// are `generated` fields, `YYYY-MM-DDTHH:MM:SSZ` (UTC) as build_index.py writes them.
-fn older(_new: Option<&str>, _cached: Option<&str>) -> bool {
-    false
+fn older(new: Option<&str>, cached: Option<&str>) -> bool {
+    match (
+        new.filter(|d| is_timestamp(d)),
+        cached.filter(|d| is_timestamp(d)),
+    ) {
+        (_, None) => false,
+        (None, Some(_)) => true,
+        // Same fixed-width format: the text order is the time order.
+        (Some(new), Some(cached)) => new < cached,
+    }
+}
+
+/// `YYYY-MM-DDTHH:MM:SSZ`.
+fn is_timestamp(d: &str) -> bool {
+    d.len() == 20
+        && d.bytes().enumerate().all(|(i, b)| match i {
+            4 | 7 => b == b'-',
+            10 => b == b'T',
+            13 | 16 => b == b':',
+            19 => b == b'Z',
+            _ => b.is_ascii_digit(),
+        })
 }
 
 fn fetch(url: &str) -> Result<String> {

@@ -76,6 +76,13 @@ catalog. You can check the file yourself:
 minisign -Vm index.json -p keys/pezzotto-launcher-catalog.pub   # key in the launcher-catalog repo
 ```
 
+A signature proves who signed the index, not when. So the launcher also refuses an index older
+than the one in its cache, by the `generated` date inside the signed file: an old index and its
+valid signature, served again by a mirror or a proxy, cannot bring back old pinned versions.
+The launcher then keeps the cached catalog and says why, as when it is offline. With no cache
+(first start), or a cache that no longer verifies (after a key change), any signed index is
+accepted and becomes the reference.
+
 ## How installs work
 
 Each catalog entry lists installers in order of preference. The launcher uses the first one
