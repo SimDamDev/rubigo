@@ -7,8 +7,10 @@ on:
     branches: [main]
     tags: ["v*"]
   workflow_dispatch:
+# Read-only by default (Strix finding #27): the build jobs run third-party actions and tools,
+# so they must not hold a token that can write to the repository or its releases.
 permissions:
-  contents: write
+  contents: read
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: true
@@ -33,7 +35,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Version
         id: version
@@ -48,12 +50,12 @@ jobs:
           fi
           grep -m1 '^version' Cargo.toml
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: ${{ matrix.target }}
           components: clippy
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.target }}
 
@@ -70,9 +72,9 @@ jobs:
         run: cargo build --release --target ${{ matrix.target }}
 
       - name: Install cargo-packager
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
-          tool: cargo-packager
+          tool: cargo-packager@0.11.8
 
       - name: Package
         run: cargo packager --release --target ${{ matrix.target }} --formats ${{ matrix.formats }}
@@ -114,7 +116,7 @@ jobs:
           IFS=, read -ra fmts <<< "${{ matrix.formats }}"
           [[ $(ls dist | wc -l) -ge $(( ${#fmts[@]} + 1 )) ]]
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ matrix.label }}
           path: dist/*
@@ -123,10 +125,13 @@ jobs:
   publish:
     needs: build
     runs-on: ubuntu-latest
+    # Only this job writes: it creates the release and uploads the files.
+    permissions:
+      contents: write
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: dist
           merge-multiple: true
