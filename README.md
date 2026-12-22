@@ -18,7 +18,7 @@ classics (GIMP, Inkscape, LibreOffice, QGIS, Blender...).
 
 The pezzotto.ai catalog has not changed since 30 October 2026. Its pinned versions fall behind:
 for example, it pins PhotoCraft v0.17.0 while upstream is at v0.23.1. Its weekly check sees
-this, but it only prints a warning. This fork will keep the catalog current and add:
+this, but it only prints a warning. This fork keeps its own catalog current, and will add:
 
 - a weekly robot that opens a pull request when a pinned version falls behind;
 - an automatic trust score per app (repository age, contributors, OpenSSF Scorecard, fake stars);
@@ -26,8 +26,8 @@ this, but it only prints a warning. This fork will keep the catalog current and 
 
 Work happens on a private Forgejo instance. This GitHub repository is a push mirror of it.
 
-**Current state:** the launcher still loads the pezzotto.ai catalog, signed with its key. Our
-own catalog and key come next.
+**Current state:** the launcher loads the Rubigo catalog, a fork of the pezzotto.ai one, signed
+with the Rubigo key.
 
 ![Rubigo](docs/screenshot.png)
 
@@ -56,8 +56,8 @@ Each release has a `SHA256SUMS.txt`. Builds are not signed with a paid certifica
 ## What's in the catalog
 
 The launcher reads its catalog from a second repository: one JSON manifest per app and a JSON
-Schema for the format. Today this is the pezzotto.ai
-[launcher-catalog](https://github.com/pezzottoai/launcher-catalog). It will be our fork of it.
+Schema for the format. This is [rubigo-catalog](https://github.com/SimDamDev/rubigo-catalog), a
+fork of the pezzotto.ai [launcher-catalog](https://github.com/pezzottoai/launcher-catalog).
 
 Some apps imitate a closed-source original. For those, the manifest carries a grade from
 [pezzotto.ai](https://pezzotto.ai/#catalog) (the `pezzotto` block): which original the app
@@ -73,7 +73,7 @@ cache. So a mirror, a proxy or a hijacked DNS entry cannot give the launcher a d
 catalog. You can check the file yourself:
 
 ```sh
-minisign -Vm index.json -p keys/pezzotto-launcher-catalog.pub   # key in the launcher-catalog repo
+minisign -Vm index.json -p keys/rubigo-catalog.pub   # key in the rubigo-catalog repo
 ```
 
 A signature proves who signed the index, not when. So the launcher also refuses an index older
