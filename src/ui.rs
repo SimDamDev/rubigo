@@ -24,11 +24,12 @@ const GAP: f32 = 14.0;
 #[derive(Clone, Copy, PartialEq)]
 enum Op {
     Install,
+    Update,
     Remove,
 }
 
-#[derive(Default)]
 struct Job {
+    op: Op,
     running: bool,
     progress: Option<f32>,
     log: Vec<String>,
@@ -113,8 +114,11 @@ impl LauncherApp {
         jobs.lock().unwrap().insert(
             app.id.clone(),
             Job {
+                op,
                 running: true,
-                ..Default::default()
+                progress: None,
+                log: Vec::new(),
+                error: None,
             },
         );
         std::thread::spawn(move || {
@@ -131,6 +135,12 @@ impl LauncherApp {
                 Op::Install => try_install(&app, &report).map(|rec| {
                     db.lock().unwrap().apps.insert(app.id.clone(), rec);
                 }),
+                Op::Update => {
+                    let rec = db.lock().unwrap().apps.get(&app.id).cloned();
+                    try_update(&app, rec, &report).map(|rec| {
+                        db.lock().unwrap().apps.insert(app.id.clone(), rec);
+                    })
+                }
                 Op::Remove => {
                     let rec = db.lock().unwrap().apps.get(&app.id).cloned();
                     match rec {
@@ -144,8 +154,10 @@ impl LauncherApp {
             let result = result.and_then(|()| db.lock().unwrap().save());
             let (text, ok) = match (&result, op) {
                 (Ok(()), Op::Install) => (format!("{} is installed", app.name), true),
+                (Ok(()), Op::Update) => (format!("{} is up to date", app.name), true),
                 (Ok(()), Op::Remove) => (format!("{} was removed", app.name), true),
                 (Err(_), Op::Install) => (format!("Could not install {}", app.name), false),
+                (Err(_), Op::Update) => (format!("Could not update {}", app.name), false),
                 (Err(_), Op::Remove) => (format!("Could not remove {}", app.name), false),
             };
             toasts.lock().unwrap().push(Toast {
@@ -179,7 +191,7 @@ fn try_install(app: &App, report: install::Report) -> anyhow::Result<install::In
     let candidates = install::candidates(app);
     let mut last_err = anyhow::anyhow!("no installer for this platform");
     for inst in candidates {
-        match install::install(app, inst, report) {
+        match install::install(app, inst, None, report) {
             Ok(rec) => return Ok(rec),
             Err(e) => {
                 report(Event::Log(format!("Failed: {e:#}")));
@@ -188,6 +200,18 @@ fn try_install(app: &App, report: install::Report) -> anyhow::Result<install::In
         }
     }
     Err(last_err)
+}
+
+/// Install the newer version pinned in the catalog, with the installer that was used before.
+fn try_update(
+    app: &App,
+    rec: Option<install::Installed>,
+    report: install::Report,
+) -> anyhow::Result<install::Installed> {
+    let rec = rec.ok_or_else(|| anyhow::anyhow!("{} is not installed", app.name))?;
+    let inst = install::update_for(app, &rec)
+        .ok_or_else(|| anyhow::anyhow!("{} is already up to date", app.name))?;
+    install::install(app, inst, Some(&rec), report)
 }
 
 fn setup_style(ctx: &egui::Context) {
@@ -407,6 +431,14 @@ impl eframe::App for LauncherApp {
             }
         }
         let installed_count = shown.iter().filter(|a| db.apps.contains_key(&a.id)).count();
+        let update_count = shown
+            .iter()
+            .filter(|a| {
+                db.apps
+                    .get(&a.id)
+                    .is_some_and(|rec| install::update_for(a, rec).is_some())
+            })
+            .count();
         let pezzotti_count = shown.iter().filter(|a| a.pezzotto.is_some()).count();
 
         egui::Panel::left("nav")
@@ -463,6 +495,21 @@ impl eframe::App for LauncherApp {
                         }
                     }
                     ui.add_space(14.0);
+                    if update_count > 0
+                        && hint_box(
+                            ui,
+                            &match update_count {
+                                1 => "1 update available.".to_owned(),
+                                n => format!("{n} updates available."),
+                            },
+                        )
+                        .interact(Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        self.view = View::Installed;
+                        self.query.clear();
+                    }
                     let mut tools: Vec<_> = unlock.iter().collect();
                     tools.sort();
                     for (tool, n) in tools {
@@ -540,7 +587,13 @@ impl eframe::App for LauncherApp {
                         ),
                         View::Installed => (
                             "Installed".to_owned(),
-                            "Apps installed with Rubigo".to_owned(),
+                            match update_count {
+                                0 => "Apps installed with Rubigo".to_owned(),
+                                1 => "Apps installed with Rubigo, 1 update available".to_owned(),
+                                n => {
+                                    format!("Apps installed with Rubigo, {n} updates available")
+                                }
+                            },
                         ),
                         View::Pezzotti => (
                             "Knock-offs".to_owned(),
@@ -964,7 +1017,13 @@ fn card(
         |ui| {
             if let Some(pz) = &app.pezzotto {
                 grade_chip(ui, pz);
-            } else if let Some(t) = app.topics.first() {
+            } else if let Some(t) = app.topics.first()
+                // Open and Update need the room of a long topic name.
+                && db
+                    .apps
+                    .get(&app.id)
+                    .is_none_or(|rec| install::update_for(app, rec).is_none())
+            {
                 chip(ui, topic_name(catalog, t), v.weak_text_color());
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1114,6 +1173,11 @@ fn details(
                     ui.label(v);
                     ui.end_row();
                 }
+                if let Some(inst) = install::update_for(app, rec) {
+                    ui.weak("Update");
+                    ui.colored_label(ACCENT, install::pinned_version(inst));
+                    ui.end_row();
+                }
             } else if let Some(inst) = install::candidates(app).first() {
                 ui.weak("Installs via");
                 ui.label(inst.kind.label());
@@ -1189,8 +1253,8 @@ fn action_buttons(
     launch: &mut Option<String>,
     full: bool,
 ) {
+    ui.spacing_mut().item_spacing.x = 8.0;
     if let Some(job) = jobs.lock().unwrap().get(&app.id).filter(|j| j.running) {
-        let installing = !db.apps.contains_key(&app.id);
         match job.progress {
             Some(p) => {
                 ui.add(
@@ -1204,10 +1268,10 @@ fn action_buttons(
             }
             None => {
                 ui.spinner();
-                ui.weak(if installing {
-                    "Installing…"
-                } else {
-                    "Removing…"
+                ui.weak(match job.op {
+                    Op::Install => "Installing…",
+                    Op::Update => "Updating…",
+                    Op::Remove => "Removing…",
                 });
             }
         }
@@ -1216,6 +1280,26 @@ fn action_buttons(
     if let Some(rec) = db.apps.get(&app.id) {
         if !rec.run.is_empty() && accent_button(ui, "Open").clicked() {
             *launch = Some(app.id.clone());
+        }
+        let update = install::update_for(app, rec);
+        if let Some(inst) = update {
+            let button = ui
+                .add(
+                    egui::Button::new(RichText::new("Update").color(ACCENT).strong())
+                        .corner_radius(14)
+                        .stroke(Stroke::new(1.0, ACCENT))
+                        .fill(Color32::TRANSPARENT)
+                        .min_size(vec2(72.0, 28.0)),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(format!(
+                    "{} → {}",
+                    rec.version.as_deref().unwrap_or("?"),
+                    install::pinned_version(inst)
+                ));
+            if button.clicked() {
+                *action = Some((app.clone(), Op::Update));
+            }
         }
         if full {
             let remove = ui
@@ -1230,7 +1314,7 @@ fn action_buttons(
             if remove.clicked() {
                 *action = Some((app.clone(), Op::Remove));
             }
-        } else if rec.run.is_empty() {
+        } else if rec.run.is_empty() && update.is_none() {
             ui.colored_label(GREEN, "✔ Installed");
         }
     } else if accent_button(ui, "Install").clicked() {
