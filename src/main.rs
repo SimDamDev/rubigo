@@ -15,7 +15,9 @@ usage: rubigo [--catalog <url|index.json|catalog-dir>] [--strict] [command]
 commands:
   (none)          open the graphical launcher
   list            list apps available for this platform; knock-offs show their original and grade
+                  (* installed, ^ installed with an update available)
   install <id>    install an app
+  update [id]     update an app, or every app, to the version pinned in the catalog
   remove <id>     uninstall an app
   run <id>        launch an installed app
 
@@ -109,10 +111,10 @@ fn cli(source: &str, cmd: &str, id: Option<&str>) -> Result<()> {
         "list" => {
             for app in &cat.apps {
                 let via = install::candidates(app).first().map(|i| i.kind.label());
-                let state = if db.apps.contains_key(&app.id) {
-                    "*"
-                } else {
-                    " "
+                let state = match db.apps.get(&app.id) {
+                    Some(rec) if install::update_for(app, rec).is_some() => "^",
+                    Some(_) => "*",
+                    None => " ",
                 };
                 let pezzotto = app
                     .pezzotto
@@ -138,7 +140,7 @@ fn cli(source: &str, cmd: &str, id: Option<&str>) -> Result<()> {
                 .ok_or_else(|| anyhow!("{id} is not in the catalog"))?;
             let mut last = None;
             for inst in install::candidates(app) {
-                match install::install(app, inst, &report) {
+                match install::install(app, inst, db.apps.get(id), &report) {
                     Ok(rec) => {
                         println!("installed {} ({})", app.name, rec.run.join(" "));
                         db.apps.insert(app.id.clone(), rec);
@@ -151,6 +153,44 @@ fn cli(source: &str, cmd: &str, id: Option<&str>) -> Result<()> {
                 }
             }
             Err(last.unwrap_or_else(|| anyhow!("no installer for {id} on this platform")))
+        }
+        "update" => {
+            if let Some(id) = id {
+                if !db.apps.contains_key(id) {
+                    bail!("{id} is not installed");
+                }
+                if !cat.apps.iter().any(|a| a.id == id) {
+                    bail!("{id} is not in the catalog");
+                }
+            }
+            let (mut done, mut failed) = (0, 0);
+            for app in cat.apps.iter().filter(|a| id.is_none_or(|id| a.id == id)) {
+                let Some(rec) = db.apps.get(&app.id) else {
+                    continue;
+                };
+                let Some(inst) = install::update_for(app, rec) else {
+                    continue;
+                };
+                match install::install(app, inst, Some(rec), &report) {
+                    Ok(rec) => {
+                        println!("updated {} to {}", app.name, install::pinned_version(inst));
+                        db.apps.insert(app.id.clone(), rec);
+                        db.save()?;
+                        done += 1;
+                    }
+                    Err(e) => {
+                        eprintln!("failed: {}: {e:#}", app.name);
+                        failed += 1;
+                    }
+                }
+            }
+            if failed > 0 {
+                bail!("updates failed: {failed}");
+            }
+            if done == 0 {
+                println!("nothing to update");
+            }
+            Ok(())
         }
         other => bail!("unknown command {other}\n\n{USAGE}"),
     }
