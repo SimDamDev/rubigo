@@ -108,13 +108,24 @@ Linux, `%APPDATA%\simdam\rubigo\data\apps` on Windows,
 needed except where winget/Homebrew/a native installer ask for them. What was installed and how
 is recorded in `installed.json` in the same directory.
 
+## Updates
+
+When the catalog pins a newer version than the installed one, the app shows an **Update** button,
+and the sidebar counts the updates. Nothing is updated without your click. The update keeps the
+format you installed, and the files the app added to its own directory. If the app is running, the
+update stops and the installed version stays in place. Rubigo never replaces a version with an
+older one.
+
+Flatpak, winget and Homebrew apps are updated by those tools, not by Rubigo.
+
 ## Usage
 
 ```sh
 rubigo                          # GUI
-rubigo list                     # apps and how they'd install here (* = installed)
+rubigo list                     # apps and how they'd install here (* = installed, ^ = update available)
 rubigo install org.qgis.qgis
 rubigo run org.qgis.qgis
+rubigo update                   # every app, or: rubigo update <id>
 rubigo remove org.qgis.qgis
 rubigo --strict install com.getartcraft.GridCraft   # only if pinned in the catalog
 rubigo --catalog ../launcher-catalog    # use a local catalog checkout (or index.json, or a URL)

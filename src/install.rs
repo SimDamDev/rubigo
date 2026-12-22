@@ -34,6 +34,10 @@ pub struct Installed {
     pub run: Vec<String>,
     #[serde(default)]
     pub dir: Option<PathBuf>,
+    /// The files Rubigo unpacked in `dir`, relative to it, with `/`. An update carries over
+    /// every other file it finds there: the app or the user made it.
+    #[serde(default)]
+    pub files: Vec<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -202,7 +206,67 @@ pub fn missing_tools(app: &App) -> Vec<&'static str> {
     out
 }
 
-pub fn install(app: &App, inst: &Installer, report: Report) -> Result<Installed> {
+/// The installer that updates `rec`, when the catalog pins a newer version than the installed
+/// one. It has the format of the installed one, so an update never leaves two copies behind.
+/// Flatpak, winget and Homebrew apps are never listed: the catalog does not know their version,
+/// and those tools update them.
+pub fn update_for<'a>(app: &'a App, rec: &Installed) -> Option<&'a Installer> {
+    let InstallerKind::Download(old) = &rec.installer.kind else {
+        return None;
+    };
+    candidates(app).into_iter().find(|i| match &i.kind {
+        InstallerKind::Download(new) => {
+            new.format == old.format
+                && new.url.is_some()
+                && matches!((&new.version, &rec.version), (Some(n), Some(o)) if newer(n, o))
+        }
+        _ => false,
+    })
+}
+
+/// The version the catalog pins for this installer.
+pub fn pinned_version(inst: &Installer) -> &str {
+    match &inst.kind {
+        InstallerKind::Download(dl) => dl.version.as_deref().unwrap_or_default(),
+        _ => "",
+    }
+}
+
+/// Is version `new` later than `old`? False when the two cannot be compared: no update is
+/// better than a downgrade.
+fn newer(new: &str, old: &str) -> bool {
+    // "artcraft-v0.41.1-rc2" -> [0, 41, 1] and "-rc2"
+    fn split(v: &str) -> Option<(Vec<u64>, &str)> {
+        let v = &v[v.find(|c: char| c.is_ascii_digit())?..];
+        let end = v
+            .find(|c: char| !c.is_ascii_digit() && c != '.')
+            .unwrap_or(v.len());
+        let mut nums = v[..end]
+            .trim_end_matches('.')
+            .split('.')
+            .map(|n| n.parse().ok())
+            .collect::<Option<Vec<u64>>>()?;
+        while nums.last() == Some(&0) {
+            nums.pop();
+        }
+        Some((nums, &v[end..]))
+    }
+    let (Some((new, new_tail)), Some((old, old_tail))) = (split(new), split(old)) else {
+        return false;
+    };
+    match new.cmp(&old) {
+        std::cmp::Ordering::Equal => new_tail.is_empty() && old_tail.starts_with('-'),
+        order => order.is_gt(),
+    }
+}
+
+/// Install `app`. `previous` is the record of the installed version, for an update.
+pub fn install(
+    app: &App,
+    inst: &Installer,
+    previous: Option<&Installed>,
+    report: Report,
+) -> Result<Installed> {
     report(Event::Log(format!(
         "Installing {} via {}",
         app.name,
@@ -214,6 +278,7 @@ pub fn install(app: &App, inst: &Installer, report: Report) -> Result<Installed>
         version: None,
         run: Vec::new(),
         dir: None,
+        files: Vec::new(),
     };
     match &inst.kind {
         InstallerKind::Flatpak {
@@ -276,7 +341,7 @@ pub fn install(app: &App, inst: &Installer, report: Report) -> Result<Installed>
                 rec.run = vec![package.clone()];
             }
         }
-        InstallerKind::Download(dl) => install_download(app, dl, &mut rec, report)?,
+        InstallerKind::Download(dl) => install_download(app, dl, previous, &mut rec, report)?,
     }
     if !inst.run.is_empty() {
         rec.run = expand_run(&inst.run, rec.dir.as_deref());
@@ -541,7 +606,13 @@ fn download(res: &Resolved, dest: &Path, report: Report) -> Result<()> {
     Ok(())
 }
 
-fn install_download(app: &App, dl: &Download, rec: &mut Installed, report: Report) -> Result<()> {
+fn install_download(
+    app: &App,
+    dl: &Download,
+    previous: Option<&Installed>,
+    rec: &mut Installed,
+    report: Report,
+) -> Result<()> {
     let res = resolve(dl, report)?;
     rec.version = res.version.clone();
     let file_name = safe_file_name(&res.file_name)?;
@@ -603,13 +674,93 @@ fn install_download(app: &App, dl: &Download, rec: &mut Installed, report: Repor
     };
     prepare_exec(&staging, &exe_rel)?;
 
-    if final_dir.exists() {
-        std::fs::remove_dir_all(&final_dir)?;
-    }
-    std::fs::rename(&staging, &final_dir)?;
+    rec.files = list_files(&staging)?;
+    let shipped = previous.map(|p| p.files.as_slice()).unwrap_or_default();
+    swap_in(&staging, &final_dir, shipped, report)?;
     rec.dir = Some(final_dir.clone());
     rec.run = vec![final_dir.join(exe_rel).display().to_string()];
     Ok(())
+}
+
+/// Put `staging` in the place of `final_dir`. The version in place is moved aside first and comes
+/// back if anything fails. Files that are not in `shipped` (the list of what Rubigo unpacked) are
+/// carried over, unless the new version has a file of that name. With an empty list nothing is
+/// known about them, so the old directory is kept next to the new one.
+fn swap_in(staging: &Path, final_dir: &Path, shipped: &[String], report: Report) -> Result<()> {
+    if !final_dir.exists() {
+        return Ok(std::fs::rename(staging, final_dir)?);
+    }
+    let old = sibling_dir(final_dir, "old");
+    if old.exists() {
+        std::fs::remove_dir_all(&old).with_context(|| format!("removing {}", old.display()))?;
+    }
+    // Windows refuses this while the app runs: nothing has changed yet.
+    if let Err(e) = std::fs::rename(final_dir, &old) {
+        let _ = std::fs::remove_dir_all(staging);
+        return Err(anyhow!(e).context("the app is in use: close it, then try again"));
+    }
+    if let Err(e) = std::fs::rename(staging, final_dir) {
+        std::fs::rename(&old, final_dir).context("putting the previous version back")?;
+        return Err(e.into());
+    }
+    let kept = if shipped.is_empty() {
+        Err(anyhow!("the list of its files is not known"))
+    } else {
+        carry_over(&old, final_dir, shipped)
+    };
+    match kept {
+        Ok(n) => {
+            if n > 0 {
+                report(Event::Log(format!(
+                    "Files kept from the previous version: {n}"
+                )));
+            }
+            let _ = std::fs::remove_dir_all(&old);
+        }
+        Err(e) => report(Event::Log(format!(
+            "The previous version stays in {}: {e:#}",
+            old.display()
+        ))),
+    }
+    Ok(())
+}
+
+/// Move the files of `old` that Rubigo did not unpack to `new`. Returns how many.
+fn carry_over(old: &Path, new: &Path, shipped: &[String]) -> Result<usize> {
+    let shipped: std::collections::HashSet<&str> = shipped.iter().map(String::as_str).collect();
+    let mut n = 0;
+    for file in list_files(old)? {
+        let dest = new.join(&file);
+        if shipped.contains(file.as_str()) || dest.symlink_metadata().is_ok() {
+            continue;
+        }
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::rename(old.join(&file), &dest).with_context(|| format!("keeping {file}"))?;
+        n += 1;
+    }
+    Ok(n)
+}
+
+/// Every file under `root`, relative to it, with `/`. Links are listed, not followed.
+fn list_files(root: &Path) -> Result<Vec<String>> {
+    fn walk(dir: &Path, prefix: &str, out: &mut Vec<String>) -> Result<()> {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let name = format!("{prefix}{}", entry.file_name().to_string_lossy());
+            if entry.file_type()?.is_dir() {
+                walk(&entry.path(), &format!("{name}/"), out)?;
+            } else {
+                out.push(name);
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    walk(root, "", &mut out)?;
+    out.sort();
+    Ok(out)
 }
 
 /// macOS: mount a DMG, copy the .app it contains to ~/Applications (no admin rights needed) and
@@ -724,9 +875,14 @@ fn single_subdir(dir: &Path) -> Result<Option<PathBuf>> {
 /// (so the final rename stays on one disk). An app id never starts with a dot, so this name
 /// can be neither another app's dir nor another app's staging dir.
 fn staging_dir(final_dir: &Path) -> PathBuf {
+    sibling_dir(final_dir, "staging")
+}
+
+fn sibling_dir(final_dir: &Path, suffix: &str) -> PathBuf {
     let mut name = std::ffi::OsString::from(".");
     name.push(final_dir.file_name().unwrap_or_default());
-    name.push(".staging");
+    name.push(".");
+    name.push(suffix);
     final_dir.with_file_name(name)
 }
 
@@ -1285,6 +1441,146 @@ Connection: close
         std::os::unix::fs::symlink(&outside, root.join("bin")).unwrap();
         assert!(prepare_exec(&root, Path::new("bin/app")).is_err());
         assert_eq!(mode(&outside.join("app")), 0o644);
+    }
+
+    #[test]
+    fn newer_compares_numbers_not_text() {
+        for (new, old) in [
+            ("v0.23.1", "v0.17.0"),
+            ("v0.10.0", "v0.9.9"),
+            ("artcraft-v0.41.1", "artcraft-v0.41.0"),
+            ("1.143.17232", "1.143.9999"),
+            ("v1.0.1", "v1.0"),
+            ("1.0", "1.0-rc2"),
+        ] {
+            assert!(newer(new, old), "{new} > {old}");
+            assert!(!newer(old, new), "{old} < {new}");
+        }
+    }
+
+    #[test]
+    fn newer_refuses_equal_or_unknown_versions() {
+        for (new, old) in [
+            ("v1.2.0", "1.2"),
+            ("1.0-rc2", "1.0-rc1"),
+            ("nightly", "v1.0"),
+            ("v1.0", "nightly"),
+            ("", ""),
+            ("99999999999999999999999", "1"),
+        ] {
+            assert!(!newer(new, old), "{new:?} / {old:?}");
+        }
+    }
+
+    fn app_with(kinds: Vec<InstallerKind>) -> App {
+        let mut app: App = serde_json::from_value(serde_json::json!({
+            "id": "org.example.App", "name": "App", "summary": "s", "license": "MIT",
+            "homepage": "https://example.org", "source_code": "https://example.org",
+            "topics": [], "installers": []
+        }))
+        .unwrap();
+        app.installers = kinds
+            .into_iter()
+            .map(|kind| Installer {
+                platform: crate::catalog::Platform::current().unwrap(),
+                arch: Vec::new(),
+                kind,
+                run: Vec::new(),
+            })
+            .collect();
+        app
+    }
+
+    fn dl(format: DownloadFormat, version: &str) -> InstallerKind {
+        InstallerKind::Download(Download {
+            format,
+            version: Some(version.into()),
+            ..pinned("https://example.org/a.zip", Some(SHA))
+        })
+    }
+
+    fn installed(kind: InstallerKind, version: Option<&str>) -> Installed {
+        Installed {
+            method: String::new(),
+            installer: app_with(vec![kind]).installers.remove(0),
+            version: version.map(str::to_string),
+            run: Vec::new(),
+            dir: None,
+            files: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn update_for_takes_the_installed_format() {
+        use DownloadFormat::{Archive, Installer as Setup};
+        let app = app_with(vec![dl(Setup, "2.0"), dl(Archive, "2.0")]);
+        let rec = installed(dl(Archive, "1.0"), Some("1.0"));
+        let found = update_for(&app, &rec).unwrap();
+        assert!(matches!(&found.kind, InstallerKind::Download(d) if d.format == Archive));
+        assert_eq!(pinned_version(found), "2.0");
+    }
+
+    #[test]
+    fn update_for_finds_nothing_to_do() {
+        use DownloadFormat::{Archive, Binary};
+        let app = app_with(vec![dl(Archive, "2.0")]);
+        for rec in [
+            installed(dl(Archive, "2.0"), Some("2.0")),
+            // Installed from "latest", past the catalog: never a downgrade.
+            installed(dl(Archive, "2.1"), Some("2.1")),
+            installed(dl(Archive, "1.0"), None),
+            installed(dl(Binary, "1.0"), Some("1.0")),
+            installed(
+                InstallerKind::Winget {
+                    package: "a".into(),
+                },
+                Some("1.0"),
+            ),
+        ] {
+            assert!(update_for(&app, &rec).is_none(), "{rec:?}");
+        }
+    }
+
+    fn put(dir: &Path, files: &[(&str, &str)]) {
+        for (name, text) in files {
+            let path = dir.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+    }
+
+    #[test]
+    fn swap_in_keeps_what_the_app_added_and_drops_old_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (new, app) = (tmp.path().join("new"), tmp.path().join("app"));
+        put(&app, &[("app.exe", "1"), ("old.dll", "1")]);
+        let shipped = list_files(&app).unwrap();
+        put(&app, &[("data/settings.json", "mine")]);
+        put(&new, &[("app.exe", "2")]);
+        swap_in(&new, &app, &shipped, &no_report).unwrap();
+        assert_eq!(list_files(&app).unwrap(), ["app.exe", "data/settings.json"]);
+        assert_eq!(std::fs::read_to_string(app.join("app.exe")).unwrap(), "2");
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn swap_in_keeps_the_old_directory_when_its_files_are_unknown() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (new, app) = (tmp.path().join("new"), tmp.path().join("app"));
+        put(&app, &[("app.exe", "1"), ("settings.json", "mine")]);
+        put(&new, &[("app.exe", "2")]);
+        swap_in(&new, &app, &[], &no_report).unwrap();
+        assert_eq!(list_files(&app).unwrap(), ["app.exe"]);
+        assert!(sibling_dir(&app, "old").join("settings.json").is_file());
+    }
+
+    #[test]
+    fn swap_in_puts_the_old_version_back_when_the_new_one_cannot_move() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = tmp.path().join("app");
+        put(&app, &[("app.exe", "1")]);
+        assert!(swap_in(&tmp.path().join("missing"), &app, &[], &no_report).is_err());
+        assert_eq!(std::fs::read_to_string(app.join("app.exe")).unwrap(), "1");
     }
 
     #[test]
