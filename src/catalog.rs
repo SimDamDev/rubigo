@@ -10,10 +10,10 @@ use serde::{Deserialize, Serialize};
 use crate::paths;
 
 pub const DEFAULT_CATALOG: &str =
-    "https://raw.githubusercontent.com/pezzottoai/launcher-catalog/main/index.json";
+    "https://raw.githubusercontent.com/SimDamDev/rubigo-catalog/main/index.json";
 /// minisign public key the catalog index is signed with
-/// (`keys/pezzotto-launcher-catalog.pub` in the launcher-catalog repository).
-pub const CATALOG_PUBLIC_KEY: &str = "RWSno9tBYnLnG/KQRfAa2iK69RTj9Zfl1ThL59bCuCs2NC71wZflkRPG";
+/// (`keys/rubigo-catalog.pub` in the rubigo-catalog repository).
+pub const CATALOG_PUBLIC_KEY: &str = "RWT2iq88eIAQPrfAep/4SgVfzNv0P+iJmdDhKVXkzgv6IqXTpSqqpwfB";
 const SCHEMA_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

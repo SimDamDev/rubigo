@@ -365,7 +365,7 @@ impl eframe::App for LauncherApp {
                             match catalog.signature {
                                 Some(SignatureStatus::Verified) => {
                                     ui.weak("· ✔ signed catalog").on_hover_text(
-                                        "index.json carries a valid pezzotto.ai signature",
+                                        "index.json carries a valid Rubigo signature",
                                     );
                                 }
                                 Some(SignatureStatus::Skipped) => {
