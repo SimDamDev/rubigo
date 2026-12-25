@@ -4,7 +4,7 @@
 name: release
 on:
   push:
-    branches: [main]
+    branches: [main, fix/macos-runner]
     tags: ["v*"]
   workflow_dispatch:
 # Read-only by default (Strix finding #27): the build jobs run third-party actions and tools,
@@ -19,6 +19,8 @@ env:
 
 jobs:
   build:
+    # macos-15-intel builds both macOS targets: since 2026-12-22 GitHub cancels jobs on macos-latest
+    # (arm64) after 15 minutes, "not acquired by Runner", and no release was published.
     name: ${{ matrix.label }}
     strategy:
       fail-fast: false
@@ -28,8 +30,8 @@ jobs:
           - { label: linux-aarch64,  os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, formats: "deb,appimage" }
           - { label: windows-x86_64, os: windows-latest,   target: x86_64-pc-windows-msvc,    formats: "nsis,wix" }
           - { label: windows-arm64,  os: windows-11-arm,   target: aarch64-pc-windows-msvc,   formats: "nsis" }
-          - { label: macos-aarch64,  os: macos-latest,     target: aarch64-apple-darwin,      formats: "app" }
-          - { label: macos-x86_64,   os: macos-latest,     target: x86_64-apple-darwin,       formats: "app" }
+          - { label: macos-aarch64,  os: macos-15-intel,   target: aarch64-apple-darwin,      formats: "app" }
+          - { label: macos-x86_64,   os: macos-15-intel,   target: x86_64-apple-darwin,       formats: "app" }
     runs-on: ${{ matrix.os }}
     defaults:
       run:
