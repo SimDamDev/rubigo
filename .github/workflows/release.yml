@@ -19,6 +19,9 @@ env:
 
 jobs:
   build:
+    # One macOS job builds both macOS targets. GitHub sometimes finds no free Mac within 15 minutes
+    # and cancels the job ("not acquired by Runner"): asking for one Mac instead of two halves the
+    # risk, and retry.yml starts the job again when it still happens.
     name: ${{ matrix.label }}
     strategy:
       fail-fast: false
@@ -28,12 +31,14 @@ jobs:
           - { label: linux-aarch64,  os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, formats: "deb,appimage" }
           - { label: windows-x86_64, os: windows-latest,   target: x86_64-pc-windows-msvc,    formats: "nsis,wix" }
           - { label: windows-arm64,  os: windows-11-arm,   target: aarch64-pc-windows-msvc,   formats: "nsis" }
-          - { label: macos-aarch64,  os: macos-latest,     target: aarch64-apple-darwin,      formats: "app" }
-          - { label: macos-x86_64,   os: macos-latest,     target: x86_64-apple-darwin,       formats: "app" }
+          - { label: macos,          os: macos-15-intel,   target: "aarch64-apple-darwin,x86_64-apple-darwin", formats: "app" }
     runs-on: ${{ matrix.os }}
     defaults:
       run:
         shell: bash
+    env:
+      # Comma-separated: one target, or two for macOS.
+      TARGETS: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
@@ -66,10 +71,10 @@ jobs:
           sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libfuse2
 
       - name: Lint
-        run: cargo clippy --release --target ${{ matrix.target }} -- -D warnings
+        run: for t in ${TARGETS//,/ }; do cargo clippy --release --target "$t" -- -D warnings || exit 1; done
 
       - name: Build
-        run: cargo build --release --target ${{ matrix.target }}
+        run: for t in ${TARGETS//,/ }; do cargo build --release --target "$t" || exit 1; done
 
       - name: Install cargo-packager
         uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
@@ -95,44 +100,51 @@ jobs:
           chmod 755 "$dir/AppRun-$arch"
 
       - name: Package
-        run: cargo packager --release --target ${{ matrix.target }} --formats ${{ matrix.formats }}
+        run: for t in ${TARGETS//,/ }; do cargo packager --release --target "$t" --formats ${{ matrix.formats }} || exit 1; done
 
       # Unsigned bundles are reported as "damaged" on Apple Silicon. Ad-hoc sign the whole bundle
       # (no Apple account needed) so macOS offers "Open Anyway" instead, then build the DMG.
       - name: Sign app and build DMG
         if: runner.os == 'macOS'
         run: |
-          rel="target/${{ matrix.target }}/release"
-          app=$(ls -d "$rel"/*.app)
-          xattr -cr "$app"
-          codesign --force --deep --sign - "$app"
-          codesign --verify --deep --strict --verbose=2 "$app"
-          stage=$(mktemp -d)
-          cp -R "$app" "$stage/"
-          ln -s /Applications "$stage/Applications"
-          hdiutil create -volname "Rubigo" -srcfolder "$stage" -ov -format UDZO "$rel/rubigo.dmg"
+          for t in ${TARGETS//,/ }; do
+            rel="target/$t/release"
+            app=$(ls -d "$rel"/*.app)
+            xattr -cr "$app"
+            codesign --force --deep --sign - "$app"
+            codesign --verify --deep --strict --verbose=2 "$app"
+            stage=$(mktemp -d)
+            cp -R "$app" "$stage/"
+            ln -s /Applications "$stage/Applications"
+            hdiutil create -volname "Rubigo" -srcfolder "$stage" -ov -format UDZO "$rel/rubigo.dmg"
+          done
 
       - name: Collect
         run: |
-          rel="target/${{ matrix.target }}/release"
-          name="rubigo-${{ steps.version.outputs.label }}-${{ matrix.label }}"
           mkdir dist
-          # Portable build: the bare executable, zipped (Windows) or tarred (Linux/macOS).
-          if [[ "$RUNNER_OS" == Windows ]]; then
-            7z a "dist/$name-portable.zip" "./$rel/rubigo.exe" >/dev/null
-          else
-            tar -C "$rel" -czf "dist/$name-portable.tar.gz" rubigo
-          fi
           shopt -s nullglob
-          for f in "$rel"/*.deb;           do cp "$f" "dist/$name.deb"; done
-          for f in "$rel"/*.AppImage;      do cp "$f" "dist/$name.AppImage"; done
-          for f in "$rel"/*-setup.exe;     do cp "$f" "dist/$name-setup.exe"; done
-          for f in "$rel"/*.msi;           do cp "$f" "dist/$name.msi"; done
-          for f in "$rel"/*.dmg;           do cp "$f" "dist/$name.dmg"; done
-          ls -la dist
-          # Fail if the packager produced nothing for a requested format (.app ships inside the DMG).
           IFS=, read -ra fmts <<< "${{ matrix.formats }}"
-          [[ $(ls dist | wc -l) -ge $(( ${#fmts[@]} + 1 )) ]]
+          for t in ${TARGETS//,/ }; do
+            rel="target/$t/release"
+            label="${{ matrix.label }}"
+            [[ "$RUNNER_OS" == macOS ]] && label="macos-${t%%-*}"
+            name="rubigo-${{ steps.version.outputs.label }}-$label"
+            # Portable build: the bare executable, zipped (Windows) or tarred (Linux/macOS).
+            if [[ "$RUNNER_OS" == Windows ]]; then
+              7z a "dist/$name-portable.zip" "./$rel/rubigo.exe" >/dev/null
+            else
+              tar -C "$rel" -czf "dist/$name-portable.tar.gz" rubigo
+            fi
+            for f in "$rel"/*.deb;           do cp "$f" "dist/$name.deb"; done
+            for f in "$rel"/*.AppImage;      do cp "$f" "dist/$name.AppImage"; done
+            for f in "$rel"/*-setup.exe;     do cp "$f" "dist/$name-setup.exe"; done
+            for f in "$rel"/*.msi;           do cp "$f" "dist/$name.msi"; done
+            for f in "$rel"/*.dmg;           do cp "$f" "dist/$name.dmg"; done
+            # Fail if the packager produced nothing for a requested format (.app ships inside the DMG).
+            n=$(ls "dist/$name"* | wc -l)
+            [[ $n -ge $(( ${#fmts[@]} + 1 )) ]] || { echo "::error::$name: only $n file(s)"; exit 1; }
+          done
+          ls -la dist
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
