@@ -619,6 +619,24 @@ fn resolve(dl: &Download, report: Report) -> Result<Resolved> {
     })
 }
 
+/// Download a file whose SHA-256 is known to `dest`. A file that does not match is deleted.
+pub fn download_pinned(url: &str, sha256: &str, dest: &Path, report: Report) -> Result<()> {
+    if !download_url_allowed(url) {
+        bail!("{url:?} is not an https address");
+    }
+    let res = Resolved {
+        url: url.to_string(),
+        file_name: dest
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        sha256: Some(sha256.to_string()),
+        version: None,
+        pinned: true,
+    };
+    download(&res, dest, report)
+}
+
 /// Download `url` to `dest`, verifying the SHA-256 when one is known.
 fn download(res: &Resolved, dest: &Path, report: Report) -> Result<()> {
     report(Event::Log(format!("Downloading {}", res.url)));

@@ -3,6 +3,7 @@
 mod catalog;
 mod install;
 mod paths;
+mod selfupdate;
 mod ui;
 
 use anyhow::{Result, anyhow, bail};

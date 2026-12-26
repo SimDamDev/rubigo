@@ -23,10 +23,30 @@ pub struct Catalog {
     pub generated: Option<String>,
     pub topics: Vec<Topic>,
     pub apps: Vec<App>,
+    /// The current release of Rubigo itself.
+    #[serde(default)]
+    pub rubigo: Option<LauncherRelease>,
     /// How a remote index was authenticated. Not part of the file; `None` for local files and
     /// directories.
     #[serde(skip)]
     pub signature: Option<SignatureStatus>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LauncherRelease {
+    pub version: String,
+    /// The release page, for the copies that cannot update themselves.
+    pub page: String,
+    #[serde(default)]
+    pub files: Vec<LauncherFile>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LauncherFile {
+    pub platform: Platform,
+    pub arch: Arch,
+    pub url: String,
+    pub sha256: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -583,6 +603,7 @@ fn load_dir(dir: &Path) -> Result<Catalog> {
         generated: None,
         topics: topics.topics,
         apps,
+        rubigo: None,
         signature: None,
     })
 }

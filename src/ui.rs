@@ -9,8 +9,12 @@ use eframe::egui::{
     StrokeKind, TextStyle, UiBuilder, Vec2, pos2, vec2,
 };
 
-use crate::catalog::{App, Catalog, Flaw, InstallerKind, Pezzotto, Platform, SignatureStatus};
+use crate::catalog::{
+    App, Catalog, Flaw, InstallerKind, LauncherFile, LauncherRelease, Pezzotto, Platform,
+    SignatureStatus,
+};
 use crate::install::{self, Db, Event};
+use crate::selfupdate;
 
 const ACCENT: Color32 = Color32::from_rgb(124, 92, 255);
 const GREEN: Color32 = Color32::from_rgb(46, 170, 104);
@@ -69,6 +73,8 @@ pub struct LauncherApp {
     view: View,
     query: String,
     selected: Option<String>,
+    /// The update of Rubigo itself, once started.
+    self_job: Arc<Mutex<Option<Job>>>,
 }
 
 impl LauncherApp {
@@ -84,6 +90,7 @@ impl LauncherApp {
             view: View::Discover,
             query: String::new(),
             selected: None,
+            self_job: Arc::default(),
         };
         app.reload(&cc.egui_ctx);
         app
@@ -171,6 +178,38 @@ impl LauncherApp {
                 if let Err(e) = result {
                     job.log.push(format!("Error: {e:#}"));
                     job.error = Some(format!("{e:#}"));
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    /// Download the setup program of a later Rubigo, start it and close.
+    fn update_self(&self, ctx: &egui::Context, version: String, file: LauncherFile) {
+        let (job, ctx) = (self.self_job.clone(), ctx.clone());
+        *job.lock().unwrap() = Some(Job {
+            op: Op::Update,
+            running: true,
+            progress: None,
+            log: Vec::new(),
+            error: None,
+        });
+        std::thread::spawn(move || {
+            let report = |ev: Event| {
+                if let (Event::Progress(p), Some(job)) = (ev, job.lock().unwrap().as_mut()) {
+                    job.progress = p;
+                }
+                ctx.request_repaint();
+            };
+            let result = selfupdate::fetch(&file, &version, &report)
+                .and_then(|setup| selfupdate::run_setup(&setup));
+            match result {
+                Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                Err(e) => {
+                    if let Some(job) = job.lock().unwrap().as_mut() {
+                        job.running = false;
+                        job.error = Some(format!("{e:#}"));
+                    }
                 }
             }
             ctx.request_repaint();
@@ -442,6 +481,7 @@ impl eframe::App for LauncherApp {
         let pezzotti_count = shown.iter().filter(|a| a.pezzotto.is_some()).count();
 
         let mut go: Option<View> = None;
+        let mut self_update: Option<(String, LauncherFile)> = None;
         egui::Panel::left("nav")
             .resizable(false)
             .exact_size(214.0)
@@ -453,6 +493,9 @@ impl eframe::App for LauncherApp {
             )
             .show(ui, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
+                    if let Some(rel) = selfupdate::available(catalog) {
+                        self_update = rubigo_update(ui, rel, &self.self_job, &self.jobs);
+                    }
                     section_label(ui, "LIBRARY");
                     if nav_item(
                         ui,
@@ -524,6 +567,9 @@ impl eframe::App for LauncherApp {
                 });
             });
 
+        if let Some((version, file)) = self_update {
+            self.update_self(&ctx, version, file);
+        }
         // The menu always leads back to the list: it closes the search and the page of the app.
         if let Some(view) = go {
             self.view = view;
@@ -820,6 +866,48 @@ fn hint_box(ui: &mut egui::Ui, text: &str) -> egui::Response {
             ui.label(RichText::new(text).small());
         })
         .response
+}
+
+/// "A new Rubigo is here", above the menu. Returns the file to install once the button is clicked.
+fn rubigo_update(
+    ui: &mut egui::Ui,
+    rel: &LauncherRelease,
+    self_job: &Mutex<Option<Job>>,
+    jobs: &Mutex<HashMap<String, Job>>,
+) -> Option<(String, LauncherFile)> {
+    let mut start = None;
+    egui::Frame::new()
+        .fill(ACCENT.gamma_multiply(0.16))
+        .corner_radius(8)
+        .inner_margin(egui::Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(format!("Rubigo {} is available", rel.version)).strong());
+            let job = self_job.lock().unwrap();
+            if let Some(job) = job.as_ref().filter(|j| j.running) {
+                ui.add(egui::ProgressBar::new(job.progress.unwrap_or(0.0)).show_percentage());
+                return;
+            }
+            if let Some(err) = job.as_ref().and_then(|j| j.error.as_ref()) {
+                ui.colored_label(RED, RichText::new(err).small());
+            }
+            let Some(file) = selfupdate::setup_for(rel) else {
+                catalog_link(ui, "Download it", &rel.page);
+                return;
+            };
+            // Closing now would cut an installation in two.
+            let busy = jobs.lock().unwrap().values().any(|j| j.running);
+            let clicked = ui
+                .add_enabled_ui(!busy, |ui| accent_button(ui, "Update and restart"))
+                .inner
+                .on_disabled_hover_text("Wait for the current installation to finish")
+                .clicked();
+            if clicked {
+                start = Some((rel.version.clone(), file.clone()));
+            }
+        });
+    ui.add_space(6.0);
+    start
 }
 
 fn accent_button(ui: &mut egui::Ui, text: &str) -> egui::Response {

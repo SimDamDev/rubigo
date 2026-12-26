@@ -118,6 +118,10 @@ older one.
 
 Flatpak, winget and Homebrew apps are updated by those tools, not by Rubigo.
 
+Rubigo updates itself too. The signed catalog names its current release, with the SHA-256 of each
+file. When it is later than yours, **Update and restart** appears above the menu. This works for a
+Windows copy installed with the setup program; the other copies get a link to the release page.
+
 ## Usage
 
 ```sh
