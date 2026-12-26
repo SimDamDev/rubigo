@@ -9,7 +9,7 @@ use eframe::egui::{
     StrokeKind, TextStyle, UiBuilder, Vec2, pos2, vec2,
 };
 
-use crate::catalog::{App, Catalog, InstallerKind, Pezzotto, Platform, SignatureStatus};
+use crate::catalog::{App, Catalog, Flaw, InstallerKind, Pezzotto, Platform, SignatureStatus};
 use crate::install::{self, Db, Event};
 
 const ACCENT: Color32 = Color32::from_rgb(124, 92, 255);
@@ -1015,7 +1015,9 @@ fn card(
             .max_rect(bottom)
             .layout(Layout::left_to_right(Align::Center)),
         |ui| {
-            if let Some(pz) = &app.pezzotto {
+            if app.flaws.iter().any(Flaw::serious) {
+                chip(ui, "⚠ Security flaw", RED);
+            } else if let Some(pz) = &app.pezzotto {
                 grade_chip(ui, pz);
             } else if let Some(t) = app.topics.first()
                 // Open and Update need the room of a long topic name.
@@ -1090,6 +1092,10 @@ fn details(
                 ui.set_width(ui.available_width());
                 ui.colored_label(RED, err);
             });
+    }
+    if !app.flaws.is_empty() {
+        ui.add_space(12.0);
+        known_flaws(ui, app);
     }
     ui.add_space(14.0);
     ui.horizontal_wrapped(|ui| {
@@ -1208,6 +1214,72 @@ fn details(
                     });
             });
     }
+}
+
+/// "2 serious security flaws known in version 3.6.1."
+fn flaws_title(flaws: &[Flaw]) -> String {
+    let serious = flaws.iter().filter(|f| f.serious()).count();
+    let (n, kind) = match serious {
+        0 => (flaws.len(), ""),
+        n => (n, "serious "),
+    };
+    let mut versions: Vec<&str> = Vec::new();
+    for v in flaws.iter().flat_map(|f| &f.versions) {
+        if !versions.contains(&v.as_str()) {
+            versions.push(v);
+        }
+    }
+    format!(
+        "{n} {kind}security flaw{} known in version {}",
+        if n == 1 { "" } else { "s" },
+        versions.join(", ")
+    )
+}
+
+/// The published flaws of the versions on offer, above everything the user reads before
+/// installing.
+fn known_flaws(ui: &mut egui::Ui, app: &App) {
+    let color = if app.flaws.iter().any(Flaw::serious) {
+        RED
+    } else {
+        ui.visuals().warn_fg_color
+    };
+    egui::Frame::new()
+        .fill(color.gamma_multiply(0.14))
+        .corner_radius(8)
+        .inner_margin(egui::Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new(format!("⚠ {}", flaws_title(&app.flaws)))
+                    .strong()
+                    .color(color),
+            );
+            ui.label(if app.flaws.iter().any(|f| f.fixed.is_none()) {
+                "Not all of them have a fixed version yet. Until then, open only files you \
+                 trust with this app, or choose another one."
+            } else {
+                "A fixed version exists: install it as soon as it is offered here."
+            });
+            egui::CollapsingHeader::new("Published advisories")
+                .id_salt(("flaws", &app.id))
+                .show(ui, |ui| {
+                    for f in &app.flaws {
+                        flaw_line(ui, f);
+                    }
+                });
+        });
+}
+
+/// What the flaw is stays on the advisory page: the user needs to know what to do about it.
+fn flaw_line(ui: &mut egui::Ui, f: &Flaw) {
+    ui.horizontal_wrapped(|ui| {
+        catalog_link(ui, &f.id, &f.url);
+        ui.weak(format!("{} · {}", f.severity, f.date));
+        if let Some(v) = &f.fixed {
+            ui.weak(format!("· fixed in {v}"));
+        }
+    });
 }
 
 /// The last versions of an app, newest first, the first one open. Versions the user does not
@@ -1386,6 +1458,26 @@ fn link_allowed(url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flaws_title_counts_the_serious_ones_first() {
+        let flaw = |severity: &str, versions: &[&str]| Flaw {
+            id: "CVE-2026-1".into(),
+            severity: severity.into(),
+            date: "2026-10-27".into(),
+            url: "https://github.com/a/b".into(),
+            versions: versions.iter().map(|v| v.to_string()).collect(),
+            fixed: None,
+        };
+        assert_eq!(
+            flaws_title(&[flaw("high", &["3.6.1"]), flaw("low", &["3.6.1"])]),
+            "1 serious security flaw known in version 3.6.1"
+        );
+        assert_eq!(
+            flaws_title(&[flaw("medium", &["1.0", "1.1"]), flaw("low", &["1.1"])]),
+            "2 security flaws known in version 1.0, 1.1"
+        );
+    }
 
     #[test]
     fn link_allowed_accepts_web_addresses() {
