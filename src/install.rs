@@ -234,7 +234,7 @@ pub fn pinned_version(inst: &Installer) -> &str {
 
 /// Is version `new` later than `old`? False when the two cannot be compared: no update is
 /// better than a downgrade.
-fn newer(new: &str, old: &str) -> bool {
+pub fn newer(new: &str, old: &str) -> bool {
     // "artcraft-v0.41.1-rc2" -> [0, 41, 1] and "-rc2"
     fn split(v: &str) -> Option<(Vec<u64>, &str)> {
         let v = &v[v.find(|c: char| c.is_ascii_digit())?..];
