@@ -70,7 +70,32 @@ pub struct App {
     /// Present when every download installer is pinned to one release file with its hash.
     #[serde(default)]
     pub certified: Option<Certified>,
+    /// Release notes of the last stable versions, newest first.
+    #[serde(default)]
+    pub releases: Vec<Release>,
     pub installers: Vec<Installer>,
+}
+
+/// One version of an app, as plain text taken from its own release notes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Release {
+    pub version: String,
+    pub date: String,
+    pub notes: String,
+    /// `notes` is only the beginning.
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub url: Option<String>,
+}
+
+impl Release {
+    /// "artcraft-v0.41.1" -> "0.41.1"
+    pub fn label(&self) -> &str {
+        self.version
+            .find(|c: char| c.is_ascii_digit())
+            .map_or(&self.version, |i| &self.version[i..])
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -564,6 +589,23 @@ mod tests {
 
     const OLD: &str = "2026-11-02T12:03:20Z";
     const NEW: &str = "2026-12-11T08:00:00Z";
+
+    #[test]
+    fn release_label_drops_the_prefix_of_the_tag() {
+        for (tag, label) in [
+            ("v0.27.0", "0.27.0"),
+            ("Audacity-4.0.2", "4.0.2"),
+            ("5.3", "5.3"),
+            ("stable", "stable"),
+        ] {
+            let rel: Release = serde_json::from_value(serde_json::json!({
+                "version": tag, "date": "2026-12-26", "notes": "x"
+            }))
+            .unwrap();
+            assert_eq!(rel.label(), label);
+            assert!(!rel.truncated && rel.url.is_none());
+        }
+    }
 
     #[test]
     fn pick_refuses_an_index_older_than_the_cache_and_keeps_the_cache() {

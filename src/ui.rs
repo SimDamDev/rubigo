@@ -1115,6 +1115,11 @@ fn details(
         pezzotto_section(ui, pz);
     }
 
+    if !app.releases.is_empty() {
+        ui.add_space(14.0);
+        whats_new(ui, app, db);
+    }
+
     ui.add_space(14.0);
     section_label(ui, "LINKS");
     catalog_link(ui, "Website", &app.homepage);
@@ -1201,6 +1206,46 @@ fn details(
                             ui.monospace(line);
                         }
                     });
+            });
+    }
+}
+
+/// The last versions of an app, newest first, the first one open. Versions the user does not
+/// have yet are marked, when both can be compared.
+fn whats_new(ui: &mut egui::Ui, app: &App, db: &Db) {
+    section_label(ui, "WHAT'S NEW");
+    let installed = db.apps.get(&app.id).and_then(|rec| rec.version.as_deref());
+    for (i, rel) in app.releases.iter().enumerate() {
+        let mut title = format!("{} · {}", rel.label(), rel.date);
+        if installed.is_some_and(|v| install::newer(&rel.version, v)) {
+            title.push_str(" · not installed yet");
+        }
+        egui::CollapsingHeader::new(title)
+            .id_salt(("release", &app.id, &rel.version))
+            .default_open(i == 0)
+            .show(ui, |ui| {
+                for line in rel.notes.lines() {
+                    match line.strip_prefix("• ") {
+                        Some(item) => {
+                            ui.horizontal_top(|ui| {
+                                ui.weak("•");
+                                ui.add(egui::Label::new(item).wrap());
+                            });
+                        }
+                        None => {
+                            ui.add_space(4.0);
+                            ui.label(line);
+                        }
+                    }
+                }
+                if let Some(url) = &rel.url {
+                    let text = if rel.truncated {
+                        "Read the rest"
+                    } else {
+                        "Release page"
+                    };
+                    catalog_link(ui, text, url);
+                }
             });
     }
 }
