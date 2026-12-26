@@ -441,6 +441,7 @@ impl eframe::App for LauncherApp {
             .count();
         let pezzotti_count = shown.iter().filter(|a| a.pezzotto.is_some()).count();
 
+        let mut go: Option<View> = None;
         egui::Panel::left("nav")
             .resizable(false)
             .exact_size(214.0)
@@ -460,7 +461,7 @@ impl eframe::App for LauncherApp {
                         "Discover",
                         Some(shown.len()),
                     ) {
-                        self.view = View::Discover;
+                        go = Some(View::Discover);
                     }
                     if nav_item(
                         ui,
@@ -469,7 +470,7 @@ impl eframe::App for LauncherApp {
                         "Installed",
                         Some(installed_count),
                     ) {
-                        self.view = View::Installed;
+                        go = Some(View::Installed);
                     }
                     if pezzotti_count > 0
                         && nav_item(
@@ -480,7 +481,7 @@ impl eframe::App for LauncherApp {
                             Some(pezzotti_count),
                         )
                     {
-                        self.view = View::Pezzotti;
+                        go = Some(View::Pezzotti);
                     }
                     ui.add_space(10.0);
                     section_label(ui, "CATEGORIES");
@@ -491,7 +492,7 @@ impl eframe::App for LauncherApp {
                         }
                         let sel = self.view == View::Topic(t.id.clone());
                         if nav_item(ui, sel, topic_color(&t.id), &t.name, Some(n)) {
-                            self.view = View::Topic(t.id.clone());
+                            go = Some(View::Topic(t.id.clone()));
                         }
                     }
                     ui.add_space(14.0);
@@ -507,8 +508,7 @@ impl eframe::App for LauncherApp {
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .clicked()
                     {
-                        self.view = View::Installed;
-                        self.query.clear();
+                        go = Some(View::Installed);
                     }
                     let mut tools: Vec<_> = unlock.iter().collect();
                     tools.sort();
@@ -523,6 +523,13 @@ impl eframe::App for LauncherApp {
                     }
                 });
             });
+
+        // The menu always leads back to the list: it closes the search and the page of the app.
+        if let Some(view) = go {
+            self.view = view;
+            self.query.clear();
+            self.selected = None;
+        }
 
         let selected = self
             .selected
@@ -544,17 +551,15 @@ impl eframe::App for LauncherApp {
                         .inner_margin(egui::Margin::same(18)),
                 )
                 .show(ui, |ui| {
+                    // Outside the scroll area: always in sight, and clear of the scroll bar.
+                    ui.with_layout(Layout::top_down(Align::Max), |ui| {
+                        close_details = ui
+                            .button("✕  Close")
+                            .on_hover_text("Back to the list (Esc)")
+                            .clicked();
+                    });
                     egui::ScrollArea::vertical().show(ui, |ui| {
-                        details(
-                            ui,
-                            app,
-                            catalog,
-                            &db,
-                            &self.jobs,
-                            &mut action,
-                            &mut launch,
-                            &mut close_details,
-                        );
+                        details(ui, app, catalog, &db, &self.jobs, &mut action, &mut launch);
                     });
                 });
         }
@@ -675,7 +680,8 @@ impl eframe::App for LauncherApp {
                                         &mut action,
                                         &mut launch,
                                     ) {
-                                        self.selected = Some(app.id.clone());
+                                        // A second click on the open app closes its page.
+                                        self.selected = (!is_sel).then(|| app.id.clone());
                                     }
                                 }
                             });
@@ -948,6 +954,24 @@ fn clamped(ui: &egui::Ui, text: &str, rows: usize, size: f32, color: Color32) ->
     ui.painter().layout_job(job)
 }
 
+/// The version to show on the tile: the installed one, else the one the catalog installs here, else
+/// the last release. None for an app that only its package manager knows.
+fn card_version<'a>(app: &'a App, db: &'a Db) -> Option<&'a str> {
+    let installed = db.apps.get(&app.id).and_then(|rec| rec.version.as_deref());
+    let pinned = || {
+        install::candidates(app)
+            .into_iter()
+            .map(install::pinned_version)
+            .find(|v| !v.is_empty())
+    };
+    let version = installed
+        .or_else(pinned)
+        .or_else(|| app.releases.first().map(|r| r.version.as_str()))?;
+    // "artcraft-v0.41.1" -> "0.41.1"
+    let start = version.find(|c: char| c.is_ascii_digit())?;
+    Some(&version[start..])
+}
+
 /// One app tile in the grid. Returns true when the tile itself (not a button) was clicked.
 #[allow(clippy::too_many_arguments)]
 fn card(
@@ -992,9 +1016,20 @@ fn card(
                 icon(ui, app, 48.0);
                 ui.vertical(|ui| {
                     ui.add_space(2.0);
-                    ui.add(
-                        egui::Label::new(RichText::new(&app.name).size(16.0).strong()).truncate(),
-                    );
+                    ui.horizontal(|ui| {
+                        // The version first, on the right: a long name is cut, never the version.
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if let Some(version) = card_version(app, db) {
+                                ui.weak(RichText::new(version).small());
+                            }
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                ui.add(
+                                    egui::Label::new(RichText::new(&app.name).size(16.0).strong())
+                                        .truncate(),
+                                );
+                            });
+                        });
+                    });
                     let by = match (&app.pezzotto, app.developer.is_empty()) {
                         (Some(pz), _) => format!("knock-off of {} · {}", pz.of, app.license),
                         (None, true) => app.license.clone(),
@@ -1047,19 +1082,7 @@ fn details(
     jobs: &Mutex<HashMap<String, Job>>,
     action: &mut Option<(App, Op)>,
     launch: &mut Option<String>,
-    close: &mut bool,
 ) {
-    ui.horizontal(|ui| {
-        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-            if ui
-                .add(egui::Button::new(RichText::new("✕").size(14.0)).frame(false))
-                .on_hover_text("Close (Esc)")
-                .clicked()
-            {
-                *close = true;
-            }
-        });
-    });
     ui.horizontal(|ui| {
         icon(ui, app, 84.0);
         ui.add_space(6.0);
