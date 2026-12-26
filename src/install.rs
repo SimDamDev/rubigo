@@ -355,10 +355,20 @@ pub fn uninstall(id: &str, rec: &Installed, report: Report) -> Result<()> {
         InstallerKind::Flatpak { flatpak_ref, .. } => {
             run_cmd(&["flatpak", "uninstall", "--user", "-y", "--noninteractive", flatpak_ref], report)?
         }
-        InstallerKind::Winget { package } => run_cmd(
-            &["winget", "uninstall", "--id", package, "--exact", "--silent", "--disable-interactivity"],
-            report,
-        )?,
+        InstallerKind::Winget { package } => {
+            run_cmd(
+                &["winget", "uninstall", "--id", package, "--exact", "--silent", "--disable-interactivity"],
+                report,
+            )?;
+            // winget trusts the exit code of the app's own uninstaller, and some return 0 without
+            // doing anything when they lack administrator rights. Others go on after returning.
+            if !gone(|| winget_has(package), 10, Duration::from_secs(3)) {
+                bail!(
+                    "the app is still installed: its uninstaller probably needs administrator rights. \
+                     Remove it in Windows Settings > Apps > Installed apps"
+                );
+            }
+        }
         InstallerKind::Homebrew { package, cask } => {
             let mut args = vec!["brew", "uninstall"];
             if *cask {
@@ -390,6 +400,50 @@ pub fn uninstall(id: &str, rec: &Installed, report: Report) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Does winget still list this package? `None` when winget gives no usable answer.
+fn winget_has(package: &str) -> Option<bool> {
+    // APPINSTALLER_CLI_ERROR_NO_APPLICATIONS_FOUND
+    const NOT_FOUND: i32 = 0x8A15_0014_u32 as i32;
+    let mut cmd = Command::new("winget");
+    cmd.args(["list", "--id", package, "--exact"])
+        .args(["--accept-source-agreements", "--disable-interactivity"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    hide_console(&mut cmd);
+    match cmd.status().ok()?.code()? {
+        0 => Some(true),
+        NOT_FOUND => Some(false),
+        _ => None,
+    }
+}
+
+/// Ask `present` up to `tries` times until the app is seen to be gone. No answer counts as
+/// still there: never announce a removal that was not seen.
+fn gone(mut present: impl FnMut() -> Option<bool>, tries: u32, wait: Duration) -> bool {
+    for i in 0..tries {
+        if i > 0 {
+            std::thread::sleep(wait);
+        }
+        if present() == Some(false) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Keep Windows from flashing a console window for a background command.
+fn hide_console(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    let _ = cmd;
 }
 
 /// The launch argv from a catalog `run` entry: `{dir}` becomes the install directory (or
@@ -425,12 +479,7 @@ fn run_cmd(argv: &[&str], report: Report) -> Result<()> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
+    hide_console(&mut cmd);
     let mut child = cmd
         .spawn()
         .with_context(|| format!("starting {}", argv[0]))?;
@@ -935,6 +984,18 @@ mod tests {
     }
 
     const SHA: &str = "84d89877f0d4041efb6bf91a16f0248f2fd573e6af05c19f96bedb9f882f7882";
+
+    #[test]
+    fn gone_waits_for_a_slow_uninstaller() {
+        let mut answers = [Some(true), None, Some(false)].into_iter();
+        assert!(gone(|| answers.next().unwrap(), 3, Duration::ZERO));
+    }
+
+    #[test]
+    fn gone_is_false_while_the_app_is_listed_or_unknown() {
+        assert!(!gone(|| Some(true), 3, Duration::ZERO));
+        assert!(!gone(|| None, 3, Duration::ZERO));
+    }
 
     #[test]
     fn download_url_allowed_accepts_https() {
