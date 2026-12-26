@@ -9,7 +9,7 @@ use eframe::egui::{
     StrokeKind, TextStyle, UiBuilder, Vec2, pos2, vec2,
 };
 
-use crate::catalog::{App, Catalog, InstallerKind, Pezzotto, Platform, SignatureStatus};
+use crate::catalog::{App, Catalog, Flaw, InstallerKind, Pezzotto, Platform, SignatureStatus};
 use crate::install::{self, Db, Event};
 
 const ACCENT: Color32 = Color32::from_rgb(124, 92, 255);
@@ -441,6 +441,7 @@ impl eframe::App for LauncherApp {
             .count();
         let pezzotti_count = shown.iter().filter(|a| a.pezzotto.is_some()).count();
 
+        let mut go: Option<View> = None;
         egui::Panel::left("nav")
             .resizable(false)
             .exact_size(214.0)
@@ -460,7 +461,7 @@ impl eframe::App for LauncherApp {
                         "Discover",
                         Some(shown.len()),
                     ) {
-                        self.view = View::Discover;
+                        go = Some(View::Discover);
                     }
                     if nav_item(
                         ui,
@@ -469,7 +470,7 @@ impl eframe::App for LauncherApp {
                         "Installed",
                         Some(installed_count),
                     ) {
-                        self.view = View::Installed;
+                        go = Some(View::Installed);
                     }
                     if pezzotti_count > 0
                         && nav_item(
@@ -480,7 +481,7 @@ impl eframe::App for LauncherApp {
                             Some(pezzotti_count),
                         )
                     {
-                        self.view = View::Pezzotti;
+                        go = Some(View::Pezzotti);
                     }
                     ui.add_space(10.0);
                     section_label(ui, "CATEGORIES");
@@ -491,7 +492,7 @@ impl eframe::App for LauncherApp {
                         }
                         let sel = self.view == View::Topic(t.id.clone());
                         if nav_item(ui, sel, topic_color(&t.id), &t.name, Some(n)) {
-                            self.view = View::Topic(t.id.clone());
+                            go = Some(View::Topic(t.id.clone()));
                         }
                     }
                     ui.add_space(14.0);
@@ -507,8 +508,7 @@ impl eframe::App for LauncherApp {
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .clicked()
                     {
-                        self.view = View::Installed;
-                        self.query.clear();
+                        go = Some(View::Installed);
                     }
                     let mut tools: Vec<_> = unlock.iter().collect();
                     tools.sort();
@@ -523,6 +523,13 @@ impl eframe::App for LauncherApp {
                     }
                 });
             });
+
+        // The menu always leads back to the list: it closes the search and the page of the app.
+        if let Some(view) = go {
+            self.view = view;
+            self.query.clear();
+            self.selected = None;
+        }
 
         let selected = self
             .selected
@@ -544,17 +551,15 @@ impl eframe::App for LauncherApp {
                         .inner_margin(egui::Margin::same(18)),
                 )
                 .show(ui, |ui| {
+                    // Outside the scroll area: always in sight, and clear of the scroll bar.
+                    ui.with_layout(Layout::top_down(Align::Max), |ui| {
+                        close_details = ui
+                            .button("✕  Close")
+                            .on_hover_text("Back to the list (Esc)")
+                            .clicked();
+                    });
                     egui::ScrollArea::vertical().show(ui, |ui| {
-                        details(
-                            ui,
-                            app,
-                            catalog,
-                            &db,
-                            &self.jobs,
-                            &mut action,
-                            &mut launch,
-                            &mut close_details,
-                        );
+                        details(ui, app, catalog, &db, &self.jobs, &mut action, &mut launch);
                     });
                 });
         }
@@ -675,7 +680,8 @@ impl eframe::App for LauncherApp {
                                         &mut action,
                                         &mut launch,
                                     ) {
-                                        self.selected = Some(app.id.clone());
+                                        // A second click on the open app closes its page.
+                                        self.selected = (!is_sel).then(|| app.id.clone());
                                     }
                                 }
                             });
@@ -948,6 +954,24 @@ fn clamped(ui: &egui::Ui, text: &str, rows: usize, size: f32, color: Color32) ->
     ui.painter().layout_job(job)
 }
 
+/// The version to show on the tile: the installed one, else the one the catalog installs here, else
+/// the last release. None for an app that only its package manager knows.
+fn card_version<'a>(app: &'a App, db: &'a Db) -> Option<&'a str> {
+    let installed = db.apps.get(&app.id).and_then(|rec| rec.version.as_deref());
+    let pinned = || {
+        install::candidates(app)
+            .into_iter()
+            .map(install::pinned_version)
+            .find(|v| !v.is_empty())
+    };
+    let version = installed
+        .or_else(pinned)
+        .or_else(|| app.releases.first().map(|r| r.version.as_str()))?;
+    // "artcraft-v0.41.1" -> "0.41.1"
+    let start = version.find(|c: char| c.is_ascii_digit())?;
+    Some(&version[start..])
+}
+
 /// One app tile in the grid. Returns true when the tile itself (not a button) was clicked.
 #[allow(clippy::too_many_arguments)]
 fn card(
@@ -992,9 +1016,20 @@ fn card(
                 icon(ui, app, 48.0);
                 ui.vertical(|ui| {
                     ui.add_space(2.0);
-                    ui.add(
-                        egui::Label::new(RichText::new(&app.name).size(16.0).strong()).truncate(),
-                    );
+                    ui.horizontal(|ui| {
+                        // The version first, on the right: a long name is cut, never the version.
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if let Some(version) = card_version(app, db) {
+                                ui.weak(RichText::new(version).small());
+                            }
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                ui.add(
+                                    egui::Label::new(RichText::new(&app.name).size(16.0).strong())
+                                        .truncate(),
+                                );
+                            });
+                        });
+                    });
                     let by = match (&app.pezzotto, app.developer.is_empty()) {
                         (Some(pz), _) => format!("knock-off of {} · {}", pz.of, app.license),
                         (None, true) => app.license.clone(),
@@ -1015,7 +1050,9 @@ fn card(
             .max_rect(bottom)
             .layout(Layout::left_to_right(Align::Center)),
         |ui| {
-            if let Some(pz) = &app.pezzotto {
+            if app.flaws.iter().any(Flaw::serious) {
+                chip(ui, "⚠ Security flaw", RED);
+            } else if let Some(pz) = &app.pezzotto {
                 grade_chip(ui, pz);
             } else if let Some(t) = app.topics.first()
                 // Open and Update need the room of a long topic name.
@@ -1045,19 +1082,7 @@ fn details(
     jobs: &Mutex<HashMap<String, Job>>,
     action: &mut Option<(App, Op)>,
     launch: &mut Option<String>,
-    close: &mut bool,
 ) {
-    ui.horizontal(|ui| {
-        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-            if ui
-                .add(egui::Button::new(RichText::new("✕").size(14.0)).frame(false))
-                .on_hover_text("Close (Esc)")
-                .clicked()
-            {
-                *close = true;
-            }
-        });
-    });
     ui.horizontal(|ui| {
         icon(ui, app, 84.0);
         ui.add_space(6.0);
@@ -1090,6 +1115,10 @@ fn details(
                 ui.set_width(ui.available_width());
                 ui.colored_label(RED, err);
             });
+    }
+    if !app.flaws.is_empty() {
+        ui.add_space(12.0);
+        known_flaws(ui, app);
     }
     ui.add_space(14.0);
     ui.horizontal_wrapped(|ui| {
@@ -1208,6 +1237,72 @@ fn details(
                     });
             });
     }
+}
+
+/// "2 serious security flaws known in version 3.6.1."
+fn flaws_title(flaws: &[Flaw]) -> String {
+    let serious = flaws.iter().filter(|f| f.serious()).count();
+    let (n, kind) = match serious {
+        0 => (flaws.len(), ""),
+        n => (n, "serious "),
+    };
+    let mut versions: Vec<&str> = Vec::new();
+    for v in flaws.iter().flat_map(|f| &f.versions) {
+        if !versions.contains(&v.as_str()) {
+            versions.push(v);
+        }
+    }
+    format!(
+        "{n} {kind}security flaw{} known in version {}",
+        if n == 1 { "" } else { "s" },
+        versions.join(", ")
+    )
+}
+
+/// The published flaws of the versions on offer, above everything the user reads before
+/// installing.
+fn known_flaws(ui: &mut egui::Ui, app: &App) {
+    let color = if app.flaws.iter().any(Flaw::serious) {
+        RED
+    } else {
+        ui.visuals().warn_fg_color
+    };
+    egui::Frame::new()
+        .fill(color.gamma_multiply(0.14))
+        .corner_radius(8)
+        .inner_margin(egui::Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new(format!("⚠ {}", flaws_title(&app.flaws)))
+                    .strong()
+                    .color(color),
+            );
+            ui.label(if app.flaws.iter().any(|f| f.fixed.is_none()) {
+                "Not all of them have a fixed version yet. Until then, open only files you \
+                 trust with this app, or choose another one."
+            } else {
+                "A fixed version exists: install it as soon as it is offered here."
+            });
+            egui::CollapsingHeader::new("Published advisories")
+                .id_salt(("flaws", &app.id))
+                .show(ui, |ui| {
+                    for f in &app.flaws {
+                        flaw_line(ui, f);
+                    }
+                });
+        });
+}
+
+/// What the flaw is stays on the advisory page: the user needs to know what to do about it.
+fn flaw_line(ui: &mut egui::Ui, f: &Flaw) {
+    ui.horizontal_wrapped(|ui| {
+        catalog_link(ui, &f.id, &f.url);
+        ui.weak(format!("{} · {}", f.severity, f.date));
+        if let Some(v) = &f.fixed {
+            ui.weak(format!("· fixed in {v}"));
+        }
+    });
 }
 
 /// The last versions of an app, newest first, the first one open. Versions the user does not
@@ -1386,6 +1481,26 @@ fn link_allowed(url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flaws_title_counts_the_serious_ones_first() {
+        let flaw = |severity: &str, versions: &[&str]| Flaw {
+            id: "CVE-2026-1".into(),
+            severity: severity.into(),
+            date: "2026-10-27".into(),
+            url: "https://github.com/a/b".into(),
+            versions: versions.iter().map(|v| v.to_string()).collect(),
+            fixed: None,
+        };
+        assert_eq!(
+            flaws_title(&[flaw("high", &["3.6.1"]), flaw("low", &["3.6.1"])]),
+            "1 serious security flaw known in version 3.6.1"
+        );
+        assert_eq!(
+            flaws_title(&[flaw("medium", &["1.0", "1.1"]), flaw("low", &["1.1"])]),
+            "2 security flaws known in version 1.0, 1.1"
+        );
+    }
 
     #[test]
     fn link_allowed_accepts_web_addresses() {

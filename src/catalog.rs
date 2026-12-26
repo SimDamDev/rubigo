@@ -73,6 +73,10 @@ pub struct App {
     /// Release notes of the last stable versions, newest first.
     #[serde(default)]
     pub releases: Vec<Release>,
+    /// Published security flaws of the versions on offer, most serious first. Empty means that
+    /// none was found, not that the app is safe.
+    #[serde(default)]
+    pub flaws: Vec<Flaw>,
     pub installers: Vec<Installer>,
 }
 
@@ -95,6 +99,27 @@ impl Release {
         self.version
             .find(|c: char| c.is_ascii_digit())
             .map_or(&self.version, |i| &self.version[i..])
+    }
+}
+
+/// One published advisory (`scripts/advisories.py` in the catalog repo).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Flaw {
+    pub id: String,
+    /// `critical`, `high`, `medium` or `low`.
+    pub severity: String,
+    pub date: String,
+    pub url: String,
+    /// The versions on offer that have it.
+    pub versions: Vec<String>,
+    /// First version without it, when there is one.
+    #[serde(default)]
+    pub fixed: Option<String>,
+}
+
+impl Flaw {
+    pub fn serious(&self) -> bool {
+        matches!(self.severity.as_str(), "critical" | "high")
     }
 }
 
