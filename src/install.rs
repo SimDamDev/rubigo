@@ -40,7 +40,7 @@ pub struct Installed {
     pub files: Vec<String>,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Db {
     pub apps: BTreeMap<String, Installed>,
 }
@@ -400,6 +400,12 @@ pub fn uninstall(id: &str, rec: &Installed, report: Report) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Was this app put in place by its own setup program? Rubigo cannot remove such a copy.
+pub fn has_own_setup(rec: &Installed) -> bool {
+    rec.dir.is_none()
+        && matches!(&rec.installer.kind, InstallerKind::Download(d) if d.format == DownloadFormat::Installer)
 }
 
 /// Does winget still list this package? `None` when winget gives no usable answer.

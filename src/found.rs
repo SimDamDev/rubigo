@@ -1,0 +1,336 @@
+//! Apps of the catalog that are on this computer although Rubigo did not install them.
+//!
+//! Windows keeps one entry per program under the `Uninstall` keys of the registry: the list shown
+//! in Settings > Apps > Installed apps. An entry is matched to an app by name. Elsewhere nothing
+//! is looked up.
+
+use std::collections::BTreeMap;
+
+use crate::catalog::{App, DownloadFormat, Installer, InstallerKind};
+use crate::install::{self, Db, Installed};
+
+/// One program that Windows lists as installed.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Program {
+    pub name: String,
+    pub version: Option<String>,
+    pub publisher: String,
+    /// Its executable, when the entry names one.
+    pub exe: Option<String>,
+}
+
+/// The records of `db`, plus one for each app that is installed without Rubigo.
+pub fn merge(db: &Db, apps: &[App]) -> Db {
+    merge_programs(db, apps, &programs())
+}
+
+fn merge_programs(db: &Db, apps: &[App], programs: &[Program]) -> Db {
+    let mut all: BTreeMap<String, Installed> = db.apps.clone();
+    for app in apps {
+        let Some(program) = find(app, programs) else {
+            continue;
+        };
+        match all.get_mut(&app.id) {
+            // Winget and the setup programs do not tell Rubigo all of this.
+            Some(rec) => {
+                if rec.version.is_none() {
+                    rec.version = program.version.clone();
+                }
+                if rec.run.is_empty() {
+                    rec.run = program.exe.iter().cloned().collect();
+                }
+            }
+            None => {
+                if let Some(rec) = record(app, program) {
+                    all.insert(app.id.clone(), rec);
+                }
+            }
+        }
+    }
+    Db { apps: all }
+}
+
+/// Does Windows still list this app?
+pub fn listed(name: &str, developer: &str) -> bool {
+    programs().iter().any(|p| same(name, developer, p))
+}
+
+/// The entry of `app`. Of several (an old version left behind), the latest.
+fn find<'a>(app: &App, programs: &'a [Program]) -> Option<&'a Program> {
+    let mut best: Option<&Program> = None;
+    for p in programs
+        .iter()
+        .filter(|p| same(&app.name, &app.developer, p))
+    {
+        let later = |b: &Program| match (&p.version, &b.version) {
+            (Some(new), Some(old)) => install::newer(new, old),
+            (new, old) => new.is_some() && old.is_none(),
+        };
+        if best.is_none_or(later) {
+            best = Some(p);
+        }
+    }
+    best
+}
+
+/// "Audacity 3.7.9" is Audacity, "Bitwarden CLI" is not Bitwarden.
+fn same(name: &str, developer: &str, program: &Program) -> bool {
+    let want = plain(name);
+    let mut got = words(&program.name);
+    if got.concat() == want {
+        return !want.is_empty();
+    }
+    // "Mozilla Thunderbird": the name of the publisher comes first.
+    let by_developer = !developer.is_empty() && plain(&program.publisher) == plain(developer);
+    if by_developer && got.first().is_some_and(|w| *w == plain(developer)) {
+        got.remove(0);
+        return !want.is_empty() && got.concat() == want;
+    }
+    false
+}
+
+fn plain(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// The words of a program name, without its version, its architecture or what is in brackets.
+fn words(name: &str) -> Vec<String> {
+    const NOISE: [&str; 10] = [
+        "x64", "x86", "arm64", "64bit", "32bit", "version", "esr", "media", "player", "user",
+    ];
+    let mut depth = 0;
+    let open: String = name
+        .chars()
+        .filter(|c| {
+            match c {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                _ => return depth <= 0,
+            }
+            false
+        })
+        .collect();
+    open.split_whitespace()
+        // "3.7.9" and "3.0.6-1" are versions, "7-Zip" is a name.
+        .filter(|w| {
+            !w.trim_start_matches('v')
+                .chars()
+                .all(|c| c.is_ascii_digit() || ".-_+".contains(c))
+        })
+        .map(plain)
+        .filter(|w| !w.is_empty() && !NOISE.contains(&w.as_str()))
+        .collect()
+}
+
+/// A record like the one Rubigo writes when it installs the app itself. winget knows the programs
+/// it did not install, so its installer is taken first: it can remove them. For the others the
+/// record says "setup program", so an update never unpacks a second copy next to the first.
+fn record(app: &App, program: &Program) -> Option<Installed> {
+    let usable = install::candidates(app);
+    let is = |i: &&&Installer, setup: bool| match &i.kind {
+        InstallerKind::Winget { .. } => !setup,
+        InstallerKind::Download(d) => setup && d.format == DownloadFormat::Installer,
+        _ => false,
+    };
+    let mut installer: Installer = usable
+        .iter()
+        .find(|i| is(i, false))
+        .or_else(|| usable.iter().find(|i| is(i, true)))
+        .or_else(|| usable.first())
+        .map(|i| (*i).clone())?;
+    if let InstallerKind::Download(d) = &mut installer.kind {
+        d.format = DownloadFormat::Installer;
+    }
+    Some(Installed {
+        method: "found on this computer".into(),
+        installer,
+        version: program.version.clone(),
+        run: program.exe.iter().cloned().collect(),
+        dir: None,
+        files: Vec::new(),
+    })
+}
+
+/// `"C:\Program Files\X\x.exe",0` -> `C:\Program Files\X\x.exe`. Only an executable that looks
+/// like the app itself: many entries name an icon file or their uninstaller.
+#[cfg(any(windows, test))]
+fn exe_of(icon: &str) -> Option<String> {
+    let path = match icon.rsplit_once(',') {
+        Some((path, n)) if n.trim().trim_start_matches('-').parse::<u32>().is_ok() => path,
+        _ => icon,
+    };
+    let path = path.trim().trim_matches('"');
+    let file = path.rsplit(['\\', '/']).next()?.to_lowercase();
+    let helper = ["unins", "setup", "install", "msiexec"]
+        .iter()
+        .any(|w| file.contains(w));
+    // A drive letter: never a file on a network share.
+    let local = path.as_bytes().get(1..3) == Some(br":\");
+    (file.ends_with(".exe") && !helper && local).then(|| path.to_owned())
+}
+
+#[cfg(not(windows))]
+fn programs() -> Vec<Program> {
+    Vec::new()
+}
+
+#[cfg(windows)]
+fn programs() -> Vec<Program> {
+    use windows_registry::{CURRENT_USER, LOCAL_MACHINE};
+    const PATHS: [&str; 2] = [
+        r"Software\Microsoft\Windows\CurrentVersion\Uninstall",
+        r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+    ];
+    let mut out = Vec::new();
+    for root in [CURRENT_USER, LOCAL_MACHINE] {
+        for path in PATHS {
+            let Ok(list) = root.open(path) else { continue };
+            let Ok(keys) = list.keys() else { continue };
+            for key in keys.filter_map(|k| list.open(k).ok()) {
+                let text = |v: &str| key.get_string(v).ok().filter(|s| !s.trim().is_empty());
+                let Some(name) = text("DisplayName") else {
+                    continue;
+                };
+                out.push(Program {
+                    name,
+                    version: text("DisplayVersion"),
+                    publisher: text("Publisher").unwrap_or_default(),
+                    exe: text("DisplayIcon")
+                        .and_then(|i| exe_of(&i))
+                        .filter(|p| std::path::Path::new(p).is_file()),
+                });
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn program(name: &str, publisher: &str, version: &str) -> Program {
+        Program {
+            name: name.into(),
+            version: Some(version.into()),
+            publisher: publisher.into(),
+            exe: None,
+        }
+    }
+
+    #[test]
+    fn same_reads_the_names_that_windows_shows() {
+        for (app, developer, name, publisher) in [
+            ("7-Zip", "Igor Pavlov", "7-Zip 26.05 (x64)", "Igor Pavlov"),
+            (
+                "7-Zip",
+                "Igor Pavlov",
+                "7-Zip 24.09 (x64 edition)",
+                "Igor Pavlov",
+            ),
+            (
+                "Audacity",
+                "Audacity team",
+                "Audacity 3.7.9",
+                "Audacity Team",
+            ),
+            ("GIMP", "The GIMP Team", "GIMP 3.0.6-1", "The GIMP Team"),
+            ("HandBrake", "The HandBrake Team", "HandBrake 1.11.2", ""),
+            (
+                "MKVToolNix",
+                "Moritz Bunkus",
+                "MKVToolNix (64-bit)",
+                "Moritz Bunkus",
+            ),
+            (
+                "Thunderbird",
+                "Mozilla",
+                "Mozilla Thunderbird ESR (x64 fr)",
+                "Mozilla",
+            ),
+            ("VLC", "VideoLAN", "VLC media player", "VideoLAN"),
+            ("VSCodium", "", "VSCodium (User)", "VSCodium"),
+            ("Agent HUD", "jazzenchen", "Agent HUD", "agenthud"),
+        ] {
+            assert!(
+                same(app, developer, &program(name, publisher, "1")),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn same_keeps_other_programs_apart() {
+        for (app, developer, name, publisher) in [
+            (
+                "Bitwarden",
+                "Bitwarden Inc.",
+                "Bitwarden CLI",
+                "Bitwarden Inc.",
+            ),
+            (
+                "ArtCraft",
+                "ArtCraft",
+                "ArtCraft Launcher",
+                "Learning Machines LLC",
+            ),
+            ("Chord", "", "Chord Studio", ""),
+            ("Thunderbird", "Mozilla", "Acme Thunderbird", "Acme"),
+            ("Thunderbird", "Mozilla", "", "Mozilla"),
+            ("Thunderbird", "Mozilla", "Mozilla 1.0", "Mozilla"),
+        ] {
+            assert!(
+                !same(app, developer, &program(name, publisher, "1")),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn exe_of_takes_the_program_only() {
+        let ok = Some(r"C:\Program Files\X\x.exe".to_owned());
+        assert_eq!(exe_of(r"C:\Program Files\X\x.exe"), ok);
+        assert_eq!(exe_of(r"C:\Program Files\X\x.exe,0"), ok);
+        assert_eq!(exe_of(r#""C:\Program Files\X\x.exe",-101"#), ok);
+        for icon in [
+            "",
+            r"C:\X\x.ico",
+            r"C:\X\unins000.exe",
+            r"C:\X\Setup.exe,0",
+            r"C:\Windows\System32\msiexec.exe",
+            r"\\server\share\x.exe",
+            "x.exe",
+        ] {
+            assert_eq!(exe_of(icon), None, "{icon}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn merge_adds_the_latest_copy_and_keeps_the_records() {
+        let app: App = serde_json::from_str(
+            r#"{"id":"org.example.App","name":"App","summary":"","license":"MIT",
+                "homepage":"","source_code":"","topics":[],"installers":[{"platform":"windows",
+                "kind":"download","format":"archive","url":"https://example.org/a.zip",
+                "version":"3.0"}]}"#,
+        )
+        .unwrap();
+        let on_pc = [program("App 1.0", "", "1.0"), program("App 2.0", "", "2.0")];
+        let apps = [app];
+        let all = merge_programs(&Db::default(), &apps, &on_pc);
+        let rec = &all.apps["org.example.App"];
+        assert_eq!(rec.version.as_deref(), Some("2.0"));
+        // The catalog offers an archive: it would land next to the installed copy.
+        assert!(install::update_for(&apps[0], rec).is_none());
+
+        let mut db = Db::default();
+        let mut own = rec.clone();
+        own.version = Some("0.5".into());
+        db.apps.insert("org.example.App".into(), own);
+        let all = merge_programs(&db, &apps, &on_pc);
+        assert_eq!(all.apps["org.example.App"].version.as_deref(), Some("0.5"));
+    }
+}
