@@ -84,9 +84,6 @@ pub struct App {
     pub topics: Vec<String>,
     #[serde(default)]
     pub tags: Vec<String>,
-    /// Present when the app is a knock-off of a closed-source original graded on pezzotto.ai.
-    #[serde(default)]
-    pub pezzotto: Option<Pezzotto>,
     /// Present when every download installer is pinned to one release file with its hash.
     #[serde(default)]
     pub certified: Option<Certified>,
@@ -97,6 +94,9 @@ pub struct App {
     /// none was found, not that the app is safe.
     #[serde(default)]
     pub flaws: Vec<Flaw>,
+    /// How settled the project is, when the catalog knows.
+    #[serde(default)]
+    pub maturity: Option<Maturity>,
     pub installers: Vec<Installer>,
 }
 
@@ -119,6 +119,37 @@ impl Release {
         self.version
             .find(|c: char| c.is_ascii_digit())
             .map_or(&self.version, |i| &self.version[i..])
+    }
+}
+
+/// How settled a project is (`scripts/maturity.py` in the catalog repo). Not a mark of quality.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Maturity {
+    /// `proven`, `early` or `sleeping`.
+    pub level: String,
+    /// When it started: "1999" or "2026-10".
+    pub since: String,
+}
+
+impl Maturity {
+    /// None for a level this version of Rubigo does not know.
+    pub fn label(&self) -> Option<&'static str> {
+        Some(match self.level.as_str() {
+            "proven" => "Proven",
+            "early" => "Early",
+            "sleeping" => "Sleeping",
+            _ => return None,
+        })
+    }
+
+    pub fn meaning(&self) -> &'static str {
+        match self.level.as_str() {
+            "proven" => "An established project: at least 3 years old, and past version 1.0.",
+            "early" => {
+                "A young project: it may be good, but nobody knows yet whether it will last."
+            }
+            _ => "Nothing has moved for a year, or the project is closed: do not expect fixes.",
+        }
     }
 }
 
@@ -147,64 +178,6 @@ impl Flaw {
 pub struct Certified {
     pub level: String,
     pub date: String,
-}
-
-/// The stall's verdict on a knock-off, copied from the pezzotto.ai clone catalog
-/// (`scripts/pezzotto_sync.py` in the catalog repo).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Pezzotto {
-    /// Id of the entry on pezzotto.ai.
-    pub entry: String,
-    /// The closed-source original.
-    pub of: String,
-    #[serde(default)]
-    pub original: Option<String>,
-    /// A to D: from how far away does it still fool you?
-    pub grade: String,
-    /// `run` when someone at the stall ran it, `desk` when graded from docs and screenshots.
-    #[serde(default)]
-    pub verified: String,
-    #[serde(default)]
-    pub status: Option<String>,
-    #[serde(default)]
-    pub checked: Option<String>,
-    #[serde(default)]
-    pub coverage: Vec<String>,
-    #[serde(default)]
-    pub missing: Vec<String>,
-}
-
-impl Pezzotto {
-    /// The entry's page on the stall.
-    pub fn page(&self) -> String {
-        format!("https://pezzotto.ai/#clone-{}", self.entry)
-    }
-
-    pub fn grade_meaning(&self) -> &'static str {
-        match self.grade.as_str() {
-            "A" => {
-                "Indistinguishable at arm's length. You could hand it to a user of the original."
-            }
-            "B" => "Convincing from three metres. Core flows match; details drift.",
-            "C" => {
-                "Recognisable from across the street. The shape is right, half the features are missing."
-            }
-            "D" => "You'd have to be told. A landing page and a dream.",
-            _ => "Not graded yet.",
-        }
-    }
-
-    pub fn ran(&self) -> bool {
-        self.verified == "run"
-    }
-
-    pub fn verified_text(&self) -> &'static str {
-        if self.ran() {
-            "run by the stall"
-        } else {
-            "desk-graded from docs, screenshots and the project's own parity claims"
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -370,8 +343,6 @@ impl App {
             .iter()
             .any(|s| s.to_lowercase().contains(&q))
             || self.tags.iter().any(|t| t.to_lowercase().contains(&q))
-            // "photoshop" finds the Photoshop knock-off
-            || self.pezzotto.as_ref().is_some_and(|p| p.of.to_lowercase().contains(&q))
     }
 }
 

@@ -10,17 +10,17 @@ use eframe::egui::{
 };
 
 use crate::catalog::{
-    App, Catalog, Flaw, InstallerKind, LauncherFile, LauncherRelease, Pezzotto, Platform,
+    App, Catalog, Flaw, InstallerKind, LauncherFile, LauncherRelease, Maturity, Platform,
     SignatureStatus,
 };
+use crate::found;
 use crate::install::{self, Db, Event};
 use crate::selfupdate;
 
 const ACCENT: Color32 = Color32::from_rgb(124, 92, 255);
 const GREEN: Color32 = Color32::from_rgb(46, 170, 104);
 const RED: Color32 = Color32::from_rgb(220, 72, 72);
-/// Stamp red, for everything knock-off.
-const STAMP: Color32 = Color32::from_rgb(200, 49, 43);
+const AMBER: Color32 = Color32::from_rgb(222, 150, 40);
 const CARD_MIN_WIDTH: f32 = 290.0;
 const CARD_HEIGHT: f32 = 156.0;
 const GAP: f32 = 14.0;
@@ -44,7 +44,23 @@ struct Toast {
     text: String,
     ok: bool,
     shown: Instant,
+    /// How long it stays in sight.
+    stay: Duration,
 }
+
+impl Toast {
+    fn new(text: String, ok: bool) -> Self {
+        Self {
+            text,
+            ok,
+            shown: Instant::now(),
+            stay: Duration::from_secs(4),
+        }
+    }
+}
+
+/// Rubigo reads the catalog again by itself after this time, to learn of new versions.
+const CHECK_EVERY: Duration = Duration::from_secs(30 * 60);
 
 enum Loaded {
     Loading,
@@ -59,15 +75,21 @@ enum Loaded {
 enum View {
     Discover,
     Installed,
-    /// Only the knock-offs: apps with a `pezzotto` block.
-    Pezzotti,
     Topic(String),
 }
 
 pub struct LauncherApp {
     source: String,
     loaded: Arc<Mutex<Loaded>>,
+    /// The apps Rubigo installed: what `installed.json` holds.
     db: Arc<Mutex<Db>>,
+    /// `db` and the apps found on this computer: what the window shows.
+    all: Arc<Mutex<Db>>,
+    /// Last time the catalog was read, and whether it is being read now.
+    checked: Arc<Mutex<(Instant, bool)>>,
+    /// The version of Rubigo the user was already told about.
+    announced: Arc<Mutex<Option<String>>>,
+    focused: bool,
     jobs: Arc<Mutex<HashMap<String, Job>>>,
     toasts: Arc<Mutex<Vec<Toast>>>,
     view: View,
@@ -85,6 +107,10 @@ impl LauncherApp {
             source,
             loaded: Arc::new(Mutex::new(Loaded::Loading)),
             db: Arc::new(Mutex::new(Db::load())),
+            all: Arc::new(Mutex::new(Db::load())),
+            checked: Arc::new(Mutex::new((Instant::now(), false))),
+            announced: Arc::default(),
+            focused: true,
             jobs: Arc::default(),
             toasts: Arc::default(),
             view: View::Discover,
@@ -96,21 +122,93 @@ impl LauncherApp {
         app
     }
 
+    /// Read the catalog from scratch, behind a spinner.
     fn reload(&self, ctx: &egui::Context) {
-        install::refresh_tools();
         *self.loaded.lock().unwrap() = Loaded::Loading;
-        let (loaded, source, ctx) = (self.loaded.clone(), self.source.clone(), ctx.clone());
+        self.check(ctx, false);
+    }
+
+    /// Read the catalog again in the background and tell what is new. The window keeps showing
+    /// the catalog it has. `asked`: the user clicked, so say something in every case.
+    fn check(&self, ctx: &egui::Context, asked: bool) {
+        {
+            let mut checked = self.checked.lock().unwrap();
+            if checked.1 {
+                return;
+            }
+            *checked = (Instant::now(), true);
+        }
+        install::refresh_tools();
+        let (loaded, source, toasts, ctx) = (
+            self.loaded.clone(),
+            self.source.clone(),
+            self.toasts.clone(),
+            ctx.clone(),
+        );
+        let (db, all, checked, announced) = (
+            self.db.clone(),
+            self.all.clone(),
+            self.checked.clone(),
+            self.announced.clone(),
+        );
         std::thread::spawn(move || {
-            let result = match crate::catalog::load(&source) {
-                Ok((catalog, warning)) => Loaded::Ready { catalog, warning },
-                Err(e) => Loaded::Failed(format!("{e:#}")),
-            };
-            *loaded.lock().unwrap() = result;
+            let mut toast = None;
+            match crate::catalog::load(&source) {
+                Ok((catalog, warning)) => {
+                    let merged = found::merge(&db.lock().unwrap().clone(), &catalog.apps);
+                    let updates = updates(&catalog.apps, &merged);
+                    let new = selfupdate::available(&catalog).map(|r| r.version.clone());
+                    let mut told = announced.lock().unwrap();
+                    if let Some(version) = new.filter(|v| asked || told.as_ref() != Some(v)) {
+                        let mut t = Toast::new(format!("Rubigo {version} is available"), true);
+                        t.stay = Duration::from_secs(15);
+                        toast = Some(t);
+                        *told = Some(version);
+                    } else if asked && warning.is_some() {
+                        toast = Some(Toast::new("Could not check: no connection".into(), false));
+                    } else if asked {
+                        let version = env!("CARGO_PKG_VERSION");
+                        let text = match updates {
+                            0 => format!("Rubigo {version} and your apps are up to date"),
+                            1 => "1 app can be updated".to_owned(),
+                            n => format!("{n} apps can be updated"),
+                        };
+                        toast = Some(Toast::new(text, true));
+                    }
+                    *all.lock().unwrap() = merged;
+                    *loaded.lock().unwrap() = Loaded::Ready { catalog, warning };
+                }
+                Err(e) => {
+                    let mut loaded = loaded.lock().unwrap();
+                    if !matches!(*loaded, Loaded::Ready { .. }) {
+                        *loaded = Loaded::Failed(format!("{e:#}"));
+                    } else if asked {
+                        toast = Some(Toast::new(format!("Could not check: {e:#}"), false));
+                    }
+                }
+            }
+            toasts.lock().unwrap().extend(toast);
+            checked.lock().unwrap().1 = false;
+            ctx.request_repaint();
+        });
+    }
+
+    /// Look again at what is installed on this computer, in the background.
+    fn rescan(&self, ctx: &egui::Context) {
+        let (loaded, db, all, ctx) = (
+            self.loaded.clone(),
+            self.db.clone(),
+            self.all.clone(),
+            ctx.clone(),
+        );
+        std::thread::spawn(move || {
+            rescan(&loaded, &db, &all);
             ctx.request_repaint();
         });
     }
 
     fn start(&self, ctx: &egui::Context, app: &App, op: Op) {
+        let (loaded, all) = (self.loaded.clone(), self.all.clone());
         let (jobs, db, toasts, ctx, app) = (
             self.jobs.clone(),
             self.db.clone(),
@@ -143,15 +241,15 @@ impl LauncherApp {
                     db.lock().unwrap().apps.insert(app.id.clone(), rec);
                 }),
                 Op::Update => {
-                    let rec = db.lock().unwrap().apps.get(&app.id).cloned();
+                    let rec = all.lock().unwrap().apps.get(&app.id).cloned();
                     try_update(&app, rec, &report).map(|rec| {
                         db.lock().unwrap().apps.insert(app.id.clone(), rec);
                     })
                 }
                 Op::Remove => {
-                    let rec = db.lock().unwrap().apps.get(&app.id).cloned();
+                    let rec = all.lock().unwrap().apps.get(&app.id).cloned();
                     match rec {
-                        Some(rec) => install::uninstall(&app.id, &rec, &report).map(|()| {
+                        Some(rec) => try_remove(&app, &rec, &report).map(|()| {
                             db.lock().unwrap().apps.remove(&app.id);
                         }),
                         None => Ok(()),
@@ -159,6 +257,7 @@ impl LauncherApp {
                 }
             };
             let result = result.and_then(|()| db.lock().unwrap().save());
+            rescan(&loaded, &db, &all);
             let (text, ok) = match (&result, op) {
                 (Ok(()), Op::Install) => (format!("{} is installed", app.name), true),
                 (Ok(()), Op::Update) => (format!("{} is up to date", app.name), true),
@@ -167,11 +266,7 @@ impl LauncherApp {
                 (Err(_), Op::Update) => (format!("Could not update {}", app.name), false),
                 (Err(_), Op::Remove) => (format!("Could not remove {}", app.name), false),
             };
-            toasts.lock().unwrap().push(Toast {
-                text,
-                ok,
-                shown: Instant::now(),
-            });
+            toasts.lock().unwrap().push(Toast::new(text, ok));
             if let Some(job) = jobs.lock().unwrap().get_mut(&app.id) {
                 job.running = false;
                 job.progress = None;
@@ -217,11 +312,7 @@ impl LauncherApp {
     }
 
     fn toast(&self, text: String, ok: bool) {
-        self.toasts.lock().unwrap().push(Toast {
-            text,
-            ok,
-            shown: Instant::now(),
-        });
+        self.toasts.lock().unwrap().push(Toast::new(text, ok));
     }
 }
 
@@ -251,6 +342,41 @@ fn try_update(
     let inst = install::update_for(app, &rec)
         .ok_or_else(|| anyhow::anyhow!("{} is already up to date", app.name))?;
     install::install(app, inst, Some(&rec), report)
+}
+
+/// Remove the app. Windows itself removes a copy that came with its own setup program: open the
+/// page where the user does it, and say so rather than announce a removal that did not happen.
+fn try_remove(app: &App, rec: &install::Installed, report: install::Report) -> anyhow::Result<()> {
+    if cfg!(windows) && install::has_own_setup(rec) && found::listed(&app.name, &app.developer) {
+        open::that("ms-settings:appsfeatures")?;
+        anyhow::bail!(
+            "Windows removes this app: choose {} in the Settings window that just opened",
+            app.name
+        );
+    }
+    install::uninstall(&app.id, rec, report)
+}
+
+/// Merge what Rubigo installed with what is on this computer. Holds one lock at a time.
+fn rescan(loaded: &Mutex<Loaded>, db: &Mutex<Db>, all: &Mutex<Db>) {
+    let apps = match &*loaded.lock().unwrap() {
+        Loaded::Ready { catalog, .. } => catalog.apps.clone(),
+        _ => return,
+    };
+    let own = db.lock().unwrap().clone();
+    let merged = found::merge(&own, &apps);
+    *all.lock().unwrap() = merged;
+}
+
+/// How many installed apps have a newer version in the catalog.
+fn updates(apps: &[App], db: &Db) -> usize {
+    apps.iter()
+        .filter(|a| {
+            db.apps
+                .get(&a.id)
+                .is_some_and(|rec| install::update_for(a, rec).is_some())
+        })
+        .count()
 }
 
 fn setup_style(ctx: &egui::Context) {
@@ -337,6 +463,7 @@ impl eframe::App for LauncherApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let mut want_reload = false;
+        let mut want_check = false;
 
         // Keyboard: Ctrl+F or / focuses search, Esc clears search, then closes the details pane.
         let search_id = egui::Id::unique("search");
@@ -378,7 +505,7 @@ impl eframe::App for LauncherApp {
                         .id(search_id)
                         .hint_text("Search apps…   Ctrl+F")
                         .margin(vec2(12.0, 7.0))
-                        .desired_width((ui.available_width() - 160.0).clamp(160.0, 460.0));
+                        .desired_width((ui.available_width() - 560.0).clamp(120.0, 460.0));
                     let resp = ui.add(search);
                     if resp.changed() && !self.query.is_empty() {
                         self.selected = None;
@@ -389,12 +516,36 @@ impl eframe::App for LauncherApp {
                         self.query.clear();
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .add(egui::Button::new(RichText::new("⟳").size(16.0)).frame(false))
-                            .on_hover_text("Reload the catalog")
+                        ui.menu_button(
+                            concat!("Rubigo ", env!("CARGO_PKG_VERSION"), "  ▼"),
+                            |ui| {
+                                ui.set_min_width(190.0);
+                                if ui.button("Check for updates").clicked() {
+                                    want_check = true;
+                                    ui.close();
+                                }
+                                ui.separator();
+                                ui.hyperlink_to(
+                                    "What's new in this version",
+                                    concat!(
+                                        "https://github.com/SimDamDev/rubigo/releases/tag/v",
+                                        env!("CARGO_PKG_VERSION")
+                                    ),
+                                );
+                                ui.hyperlink_to(
+                                    "Source code",
+                                    "https://github.com/SimDamDev/rubigo",
+                                );
+                            },
+                        );
+                        if self.checked.lock().unwrap().1 {
+                            ui.spinner();
+                        } else if ui
+                            .button("⟳ Check for updates")
+                            .on_hover_text("Rubigo also checks by itself every half hour")
                             .clicked()
                         {
-                            want_reload = true;
+                            want_check = true;
                         }
                         let host = Platform::current()
                             .map(Platform::label)
@@ -451,7 +602,7 @@ impl eframe::App for LauncherApp {
             _ => None,
         };
 
-        let db = self.db.lock().unwrap();
+        let db = self.all.lock().unwrap();
         // Only apps that can be installed here (or already are) are shown at all.
         let shown: Vec<&App> = catalog
             .apps
@@ -470,15 +621,7 @@ impl eframe::App for LauncherApp {
             }
         }
         let installed_count = shown.iter().filter(|a| db.apps.contains_key(&a.id)).count();
-        let update_count = shown
-            .iter()
-            .filter(|a| {
-                db.apps
-                    .get(&a.id)
-                    .is_some_and(|rec| install::update_for(a, rec).is_some())
-            })
-            .count();
-        let pezzotti_count = shown.iter().filter(|a| a.pezzotto.is_some()).count();
+        let update_count = updates(&catalog.apps, &db);
 
         let mut go: Option<View> = None;
         let mut self_update: Option<(String, LauncherFile)> = None;
@@ -514,17 +657,6 @@ impl eframe::App for LauncherApp {
                         Some(installed_count),
                     ) {
                         go = Some(View::Installed);
-                    }
-                    if pezzotti_count > 0
-                        && nav_item(
-                            ui,
-                            self.view == View::Pezzotti,
-                            STAMP,
-                            "Knock-offs",
-                            Some(pezzotti_count),
-                        )
-                    {
-                        go = Some(View::Pezzotti);
                     }
                     ui.add_space(10.0);
                     section_label(ui, "CATEGORIES");
@@ -628,28 +760,22 @@ impl eframe::App for LauncherApp {
                         View::Discover => (
                             "Discover".to_owned(),
                             format!(
-                                "{} open-source apps ready to install on {}, {} of them knock-offs",
+                                "{} open-source apps ready to install on {}",
                                 shown.len(),
                                 Platform::current()
                                     .map(Platform::label)
                                     .unwrap_or("this system"),
-                                pezzotti_count
                             ),
                         ),
                         View::Installed => (
                             "Installed".to_owned(),
                             match update_count {
-                                0 => "Apps installed with Rubigo".to_owned(),
-                                1 => "Apps installed with Rubigo, 1 update available".to_owned(),
+                                0 => "The apps of this catalog that are on your computer".to_owned(),
+                                1 => "The apps of this catalog that are on your computer, 1 update available".to_owned(),
                                 n => {
-                                    format!("Apps installed with Rubigo, {n} updates available")
+                                    format!("The apps of this catalog that are on your computer, {n} updates available")
                                 }
                             },
-                        ),
-                        View::Pezzotti => (
-                            "Knock-offs".to_owned(),
-                            "Open-source imitations of closed-source apps, graded on pezzotto.ai by how far away they still fool you"
-                                .to_owned(),
                         ),
                         View::Topic(id) => catalog
                             .topics
@@ -668,7 +794,6 @@ impl eframe::App for LauncherApp {
                             || match &self.view {
                                 View::Discover => true,
                                 View::Installed => db.apps.contains_key(&a.id),
-                                View::Pezzotti => a.pezzotto.is_some(),
                                 View::Topic(t) => a.topics.iter().any(|x| x == t),
                             }
                     })
@@ -736,10 +861,10 @@ impl eframe::App for LauncherApp {
                     });
             });
 
-        // Toasts, bottom right, for four seconds each.
+        // Toasts, bottom right, for a few seconds each.
         {
             let mut toasts = self.toasts.lock().unwrap();
-            toasts.retain(|t| t.shown.elapsed() < Duration::from_secs(4));
+            toasts.retain(|t| t.shown.elapsed() < t.stay);
             if !toasts.is_empty() {
                 egui::Area::new(egui::Id::unique("toasts"))
                     .anchor(Align2::RIGHT_BOTTOM, vec2(-18.0, -18.0))
@@ -783,6 +908,17 @@ impl eframe::App for LauncherApp {
         if want_reload {
             self.reload(&ctx);
         }
+        // The user may come back from the Windows settings, or from a setup program.
+        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+        if focused && !self.focused {
+            self.rescan(&ctx);
+        }
+        self.focused = focused;
+        let since = self.checked.lock().unwrap().0.elapsed();
+        if want_check || since >= CHECK_EVERY {
+            self.check(&ctx, want_check);
+        }
+        ctx.request_repaint_after(CHECK_EVERY.saturating_sub(since));
     }
 }
 
@@ -920,105 +1056,34 @@ fn accent_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+/// "Proven" or "Early", with what it means on hover. False when there is nothing to show.
+fn maturity_chip(ui: &mut egui::Ui, maturity: Option<&Maturity>, full: bool) -> bool {
+    let Some((m, label)) = maturity.and_then(|m| Some((m, m.label()?))) else {
+        return false;
+    };
+    let color = match m.level.as_str() {
+        "proven" => GREEN,
+        "early" => AMBER,
+        _ => RED,
+    };
+    let text = match full {
+        true => format!("{label} · since {}", m.since),
+        false => label.to_owned(),
+    };
+    chip(ui, &text, color).on_hover_text(format!("{} Since {}.", m.meaning(), m.since));
+    true
+}
+
 /// A small rounded label, tinted with `color`.
-fn chip(ui: &mut egui::Ui, text: &str, color: Color32) {
+fn chip(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
     egui::Frame::new()
         .fill(color.gamma_multiply(0.16))
         .corner_radius(10)
         .inner_margin(egui::Margin::symmetric(8, 2))
         .show(ui, |ui| {
             ui.label(RichText::new(text).size(11.5).color(color));
-        });
-}
-
-/// "IMITATION · B" in stamp red, with the grade's meaning on hover.
-fn grade_chip(ui: &mut egui::Ui, pz: &Pezzotto) {
-    egui::Frame::new()
-        .fill(STAMP.gamma_multiply(0.16))
-        .corner_radius(10)
-        .inner_margin(egui::Margin::symmetric(8, 2))
-        .show(ui, |ui| {
-            ui.label(
-                RichText::new(format!("IMITATION · {}", pz.grade))
-                    .size(11.5)
-                    .strong()
-                    .color(STAMP),
-            );
         })
         .response
-        .on_hover_text(format!("Grade {}: {}", pz.grade, pz.grade_meaning()));
-}
-
-/// The grade as a stamp: a red rounded square with the letter in it.
-fn grade_badge(ui: &mut egui::Ui, grade: &str, size: f32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
-    let painter = ui.painter();
-    painter.rect(
-        rect,
-        (size * 0.2) as u8,
-        STAMP.gamma_multiply(0.14),
-        Stroke::new(2.0, STAMP),
-        StrokeKind::Inside,
-    );
-    painter.text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        grade,
-        FontId::proportional(size * 0.6),
-        STAMP,
-    );
-}
-
-/// The stall's verdict: grade, how it was reached, what the knock-off has and lacks.
-fn pezzotto_section(ui: &mut egui::Ui, pz: &Pezzotto) {
-    section_label(ui, "IMITATION GRADE");
-    ui.horizontal(|ui| {
-        grade_badge(ui, &pz.grade, 52.0);
-        ui.add_space(4.0);
-        ui.vertical(|ui| {
-            ui.set_max_width(ui.available_width());
-            ui.add(egui::Label::new(RichText::new(pz.grade_meaning()).strong()).wrap());
-            let mut how = pz.verified_text().to_owned();
-            if let Some(checked) = &pz.checked {
-                how.push_str(&format!(", checked {checked}"));
-            }
-            if let Some(status) = &pz.status {
-                how.push_str(&format!(" · upstream {status}"));
-            }
-            ui.add(egui::Label::new(RichText::new(how).small().weak()).wrap());
-        });
-    });
-    if !pz.ran() {
-        ui.add_space(4.0);
-        hint_box(
-            ui,
-            "Desk grade: nobody at the stall has run this one yet. The grade comes from what the project shows and claims.",
-        );
-    }
-    if !pz.missing.is_empty() {
-        ui.add_space(6.0);
-        egui::CollapsingHeader::new(format!(
-            "What {} has that this doesn't ({})",
-            pz.of,
-            pz.missing.len()
-        ))
-        .id_salt(("missing", &pz.entry))
-        .default_open(true)
-        .show(ui, |ui| {
-            for item in &pz.missing {
-                ui.label(format!("• {item}"));
-            }
-        });
-    }
-    if !pz.coverage.is_empty() {
-        egui::CollapsingHeader::new(format!("What the knock-off covers ({})", pz.coverage.len()))
-            .id_salt(("coverage", &pz.entry))
-            .show(ui, |ui| {
-                for item in &pz.coverage {
-                    ui.label(format!("• {item}"));
-                }
-            });
-    }
 }
 
 fn topic_name<'a>(catalog: &'a Catalog, id: &'a str) -> &'a str {
@@ -1118,10 +1183,10 @@ fn card(
                             });
                         });
                     });
-                    let by = match (&app.pezzotto, app.developer.is_empty()) {
-                        (Some(pz), _) => format!("knock-off of {} · {}", pz.of, app.license),
-                        (None, true) => app.license.clone(),
-                        (None, false) => format!("{} · {}", app.developer, app.license),
+                    let by = if app.developer.is_empty() {
+                        app.license.clone()
+                    } else {
+                        format!("{} · {}", app.developer, app.license)
                     };
                     ui.add(egui::Label::new(RichText::new(by).small().weak()).truncate());
                 });
@@ -1140,8 +1205,8 @@ fn card(
         |ui| {
             if app.flaws.iter().any(Flaw::serious) {
                 chip(ui, "⚠ Security flaw", RED);
-            } else if let Some(pz) = &app.pezzotto {
-                grade_chip(ui, pz);
+            } else if maturity_chip(ui, app.maturity.as_ref(), false) {
+                // Said it all: no room for more next to Open and Update.
             } else if let Some(t) = app.topics.first()
                 // Open and Update need the room of a long topic name.
                 && db
@@ -1180,9 +1245,6 @@ fn details(
             if !app.developer.is_empty() {
                 ui.weak(&app.developer);
             }
-            if let Some(pz) = &app.pezzotto {
-                ui.colored_label(STAMP, format!("an imitation of {}", pz.of));
-            }
             if db.apps.contains_key(&app.id) {
                 ui.colored_label(GREEN, "✔ Installed");
             }
@@ -1211,6 +1273,7 @@ fn details(
     ui.add_space(14.0);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+        maturity_chip(ui, app.maturity.as_ref(), true);
         for t in &app.topics {
             chip(ui, topic_name(catalog, t), ACCENT);
         }
@@ -1227,11 +1290,6 @@ fn details(
         ui.label(para.trim());
     }
 
-    if let Some(pz) = &app.pezzotto {
-        ui.add_space(14.0);
-        pezzotto_section(ui, pz);
-    }
-
     if !app.releases.is_empty() {
         ui.add_space(14.0);
         whats_new(ui, app, db);
@@ -1241,12 +1299,6 @@ fn details(
     section_label(ui, "LINKS");
     catalog_link(ui, "Website", &app.homepage);
     catalog_link(ui, "Source code", &app.source_code);
-    if let Some(pz) = &app.pezzotto {
-        catalog_link(ui, "Entry on pezzotto.ai", &pz.page());
-        if let Some(original) = &pz.original {
-            catalog_link(ui, &format!("The original: {}", pz.of), original);
-        }
-    }
 
     ui.add_space(10.0);
     section_label(ui, "INFORMATION");
@@ -1593,7 +1645,7 @@ mod tests {
     #[test]
     fn link_allowed_accepts_web_addresses() {
         for url in [
-            "https://pezzotto.ai/#clone-chord",
+            "https://example.org/#part",
             "https://github.com/SimDamDev/rubigo",
             "http://example.org/",
             "HTTPS://Example.org/x",

@@ -59,14 +59,6 @@ The launcher reads its catalog from a second repository: one JSON manifest per a
 Schema for the format. This is [rubigo-catalog](https://github.com/SimDamDev/rubigo-catalog), a
 fork of the pezzotto.ai [launcher-catalog](https://github.com/pezzottoai/launcher-catalog).
 
-Some apps imitate a closed-source original. For those, the manifest carries a grade from
-[pezzotto.ai](https://pezzotto.ai/#catalog) (the `pezzotto` block): which original the app
-imitates, its grade from A to D, whether someone actually ran it, and what the original has
-that the clone lacks. The launcher shows an `IMITATION · B` badge on the tile, a **Knock-offs**
-view in the sidebar, and a grade pane in the details, with the missing features and a link to
-the entry on pezzotto.ai. A search for the original ("photoshop") finds its imitation. The
-grade is pezzotto.ai's, not ours.
-
 The published `index.json` is signed (minisign, Ed25519), and the launcher ships the public
 key. The launcher refuses an index with a missing or bad signature, also from the offline
 cache. So a mirror, a proxy or a hijacked DNS entry cannot give the launcher a different
@@ -116,10 +108,15 @@ format you installed, and the files the app added to its own directory. If the a
 update stops and the installed version stays in place. Rubigo never replaces a version with an
 older one.
 
+On Windows, **Installed** also lists the apps of the catalog that were already on your computer:
+Rubigo reads the list of installed programs of Windows and compares the names. It can open them, and
+update those whose setup program is in the catalog.
+
 Flatpak, winget and Homebrew apps are updated by those tools, not by Rubigo.
 
 Rubigo updates itself too. The signed catalog names its current release, with the SHA-256 of each
-file. When it is later than yours, **Update and restart** appears above the menu. This works for a
+file. Rubigo looks for it when it starts, then every half hour, or when you click **Check for
+updates**. When it is later than yours, **Update and restart** appears above the menu. This works for a
 Windows copy installed with the setup program; the other copies get a link to the release page.
 
 ## Usage
@@ -175,6 +172,7 @@ To cut a release: `git tag v0.2.0 && git push origin v0.2.0`.
 ## Layout
 
 - `src/catalog.rs`: catalog data model (mirrors the catalog's JSON Schema) and loading/caching
+- `src/found.rs`: apps installed without Rubigo
 - `src/install.rs`: installers, uninstall, launch, `installed.json`
 - `src/ui.rs`: egui front end
 - `src/main.rs`: CLI entry point
@@ -188,4 +186,4 @@ name, environment variables and per-user data directory. An older install keeps 
 
 ## License
 
-[MIT](LICENSE). No affiliation with pezzotto.ai, or with any of the originals the clones imitate.
+[MIT](LICENSE). No affiliation with pezzotto.ai.

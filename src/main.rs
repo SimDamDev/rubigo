@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod catalog;
+mod found;
 mod install;
 mod paths;
 mod selfupdate;
@@ -15,7 +16,7 @@ usage: rubigo [--catalog <url|index.json|catalog-dir>] [--strict] [command]
 
 commands:
   (none)          open the graphical launcher
-  list            list apps available for this platform; knock-offs show their original and grade
+  list            list apps available for this platform
                   (* installed, ^ installed with an update available)
   install <id>    install an app
   update [id]     update an app, or every app, to the version pinned in the catalog
@@ -110,6 +111,7 @@ fn cli(source: &str, cmd: &str, id: Option<&str>) -> Result<()> {
     }
     match cmd {
         "list" => {
+            let db = found::merge(&db, &cat.apps);
             for app in &cat.apps {
                 let via = install::candidates(app).first().map(|i| i.kind.label());
                 let state = match db.apps.get(&app.id) {
@@ -117,13 +119,8 @@ fn cli(source: &str, cmd: &str, id: Option<&str>) -> Result<()> {
                     Some(_) => "*",
                     None => " ",
                 };
-                let pezzotto = app
-                    .pezzotto
-                    .as_ref()
-                    .map(|p| format!("  imitation of {} ({})", p.of, p.grade))
-                    .unwrap_or_default();
                 println!(
-                    "{state} {:32} {:14} {:18} {}{pezzotto}",
+                    "{state} {:32} {:14} {:18} {}",
                     app.id,
                     app.name,
                     app.license,
