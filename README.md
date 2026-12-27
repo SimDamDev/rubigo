@@ -32,7 +32,7 @@ with the Rubigo key.
 ![Rubigo](docs/screenshot.png)
 
 Only apps that can actually be installed on your machine are listed; if some need a package
-manager you don't have (Flatpak, winget, Homebrew), the sidebar says how many more you'd get.
+manager you don't have (Flatpak, winget, Homebrew), the bottom of the page says how many more you'd get.
 Ctrl+F (or `/`) searches, Esc clears the search and closes the details pane.
 
 ## Downloads
@@ -103,7 +103,7 @@ is recorded in `installed.json` in the same directory.
 ## Updates
 
 When the catalog pins a newer version than the installed one, the app shows an **Update** button,
-and the sidebar counts the updates. Nothing is updated without your click. The update keeps the
+and the Updates tab counts them. Nothing is updated without your click. The update keeps the
 format you installed, and the files the app added to its own directory. If the app is running, the
 update stops and the installed version stays in place. Rubigo never replaces a version with an
 older one.
