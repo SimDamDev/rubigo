@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, FontId, Layout, Rect, RichText, Sense, Stroke,
-    StrokeKind, TextStyle, UiBuilder, Vec2, pos2, vec2,
+    self, Align, Align2, Color32, CornerRadius, FontFamily, FontId, Layout, Rect, RichText, Sense,
+    Stroke, StrokeKind, TextFormat, TextStyle, UiBuilder, Vec2, pos2, vec2,
 };
 
 use crate::catalog::{
@@ -18,12 +18,58 @@ use crate::install::{self, Db, Event};
 use crate::selfupdate;
 
 const ACCENT: Color32 = Color32::from_rgb(124, 92, 255);
+
+/// The accent colour for the dark and the light theme: the one chosen in the settings of
+/// Windows, else the purple of Rubigo.
+fn system_accent() -> [Color32; 2] {
+    #[cfg(windows)]
+    if let Ok(palette) = windows_registry::CURRENT_USER
+        .open(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Accent")
+        .and_then(|key| key.get_value("AccentPalette"))
+        // Eight colours of four bytes, from the lightest to the darkest. Windows itself takes
+        // the second on a dark ground and the fifth on a light one.
+        && palette.len() >= 20
+    {
+        return [4, 16].map(|i| Color32::from_rgb(palette[i], palette[i + 1], palette[i + 2]));
+    }
+    [ACCENT; 2]
+}
+
+fn accent(v: &egui::Visuals) -> Color32 {
+    v.selection.bg_fill
+}
+
+/// Black or white, whichever reads best on this colour.
+fn text_on(color: Color32) -> Color32 {
+    if color.intensity() > 0.45 {
+        Color32::BLACK
+    } else {
+        Color32::WHITE
+    }
+}
 const GREEN: Color32 = Color32::from_rgb(46, 170, 104);
 const RED: Color32 = Color32::from_rgb(220, 72, 72);
 const AMBER: Color32 = Color32::from_rgb(222, 150, 40);
 const CARD_MIN_WIDTH: f32 = 290.0;
 const CARD_HEIGHT: f32 = 156.0;
 const GAP: f32 = 14.0;
+
+/// True where the window follows the habits of macOS: rounder corners, darker ground, the open
+/// page filled and not underlined. A debug build shows it anywhere with RUBIGO_LOOK=macos.
+fn mac() -> bool {
+    cfg!(target_os = "macos")
+        || cfg!(debug_assertions) && std::env::var("RUBIGO_LOOK").is_ok_and(|look| look == "macos")
+}
+
+/// Corners of buttons.
+fn round() -> u8 {
+    if mac() { 8 } else { 4 }
+}
+
+/// Corners of cards.
+fn round_card() -> u8 {
+    if mac() { 12 } else { 8 }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Op {
@@ -102,11 +148,15 @@ pub struct LauncherApp {
     hidden: HashSet<String>,
     /// The update of Rubigo itself, once started.
     self_job: Arc<Mutex<Option<Job>>>,
+    /// The colour last given to the title bar of Windows.
+    #[cfg(windows)]
+    title_bar: Option<Color32>,
 }
 
 impl LauncherApp {
     pub fn new(cc: &eframe::CreationContext<'_>, source: String) -> Self {
         egui_extras::install_image_loaders(&cc.egui_ctx);
+        setup_fonts(&cc.egui_ctx);
         setup_style(&cc.egui_ctx);
         let app = Self {
             source,
@@ -124,6 +174,8 @@ impl LauncherApp {
             queue: VecDeque::new(),
             hidden: HashSet::new(),
             self_job: Arc::default(),
+            #[cfg(windows)]
+            title_bar: None,
         };
         app.reload(&cc.egui_ctx);
         app
@@ -386,7 +438,96 @@ fn has_update(app: &App, db: &Db) -> bool {
         .is_some_and(|rec| install::update_for(app, rec).is_some())
 }
 
+/// The family for titles and names. egui's `strong()` only changes the colour.
+fn semibold(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("semibold".into()))
+}
+
+/// The font of the system, on Windows and macOS. Elsewhere, and for the signs it lacks, egui's own.
+fn setup_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    let base = fonts.families[&FontFamily::Proportional].clone();
+    let (regular, bold) = if cfg!(windows) {
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+        let dir = std::path::Path::new(&root).join("Fonts");
+        (dir.join("segoeui.ttf"), dir.join("seguisb.ttf"))
+    } else if cfg!(target_os = "macos") {
+        // One file for every weight, and egui draws the default one: titles stand out by size.
+        let file = std::path::PathBuf::from("/System/Library/Fonts/SFNS.ttf");
+        (file.clone(), file)
+    } else {
+        Default::default()
+    };
+    for (family, name, file) in [
+        (FontFamily::Proportional, "system", regular),
+        (FontFamily::Name("semibold".into()), "system-semibold", bold),
+    ] {
+        let mut names = base.clone();
+        if let Ok(bytes) = std::fs::read(file) {
+            let data = Arc::new(egui::FontData::from_owned(bytes));
+            fonts.font_data.insert(name.to_owned(), data);
+            names.insert(0, name.to_owned());
+        }
+        if let Some(icons) = icon_font() {
+            let data = Arc::new(egui::FontData::from_static(icons));
+            fonts.font_data.insert("icons".to_owned(), data);
+            names.push("icons".to_owned());
+        }
+        fonts.families.insert(family, names);
+    }
+    ctx.set_fonts(fonts);
+}
+
+/// The icon font of Windows 11, else the one of Windows 10. They share their numbers.
+#[cfg(windows)]
+fn icon_font() -> Option<&'static [u8]> {
+    static FONT: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
+    FONT.get_or_init(|| {
+        let root = std::env::var_os("SystemRoot")?;
+        let dir = std::path::Path::new(&root).join("Fonts");
+        ["SegoeIcons.ttf", "segmdl2.ttf"]
+            .iter()
+            .find_map(|file| std::fs::read(dir.join(file)).ok())
+    })
+    .as_deref()
+}
+
+#[cfg(not(windows))]
+fn icon_font() -> Option<&'static [u8]> {
+    None
+}
+
+/// A sign and a text: the icon of Windows where its font is there, else a sign egui can draw.
+fn icon_text(icon: &str, other: &str, text: &str) -> String {
+    let sign = if icon_font().is_some() { icon } else { other };
+    format!("{sign}  {text}")
+}
+
+/// Gives the title bar of Windows the colour of the window, so that they read as one.
+#[cfg(windows)]
+fn blend_title_bar(frame: &eframe::Frame, color: Color32) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::Graphics::Dwm::{DWMWA_CAPTION_COLOR, DwmSetWindowAttribute};
+    let Ok(handle) = frame.window_handle() else {
+        return;
+    };
+    if let RawWindowHandle::Win32(window) = handle.as_raw() {
+        let value = u32::from_le_bytes([color.r(), color.g(), color.b(), 0]);
+        // SAFETY: the window is alive (we hold its frame) and the size is the one of the value.
+        // Windows 10 does not know this attribute and answers with an error, without harm.
+        unsafe {
+            DwmSetWindowAttribute(
+                window.hwnd.get() as _,
+                DWMWA_CAPTION_COLOR as u32,
+                (&raw const value).cast(),
+                size_of::<u32>() as u32,
+            );
+        }
+    }
+}
+
 fn setup_style(ctx: &egui::Context) {
+    let accents = system_accent();
     ctx.all_styles_mut(|s| {
         s.text_styles
             .insert(TextStyle::Heading, FontId::proportional(24.0));
@@ -403,7 +544,7 @@ fn setup_style(ctx: &egui::Context) {
         s.spacing.interact_size.y = 26.0;
 
         let v = &mut s.visuals;
-        let radius = CornerRadius::same(8);
+        let radius = CornerRadius::same(round());
         for w in [
             &mut v.widgets.noninteractive,
             &mut v.widgets.inactive,
@@ -415,59 +556,69 @@ fn setup_style(ctx: &egui::Context) {
         }
         v.window_corner_radius = CornerRadius::same(12);
         v.menu_corner_radius = CornerRadius::same(10);
-        v.selection.bg_fill = ACCENT;
-        v.selection.stroke = Stroke::new(1.0, Color32::WHITE);
-        v.hyperlink_color = if v.dark_mode {
-            Color32::from_rgb(165, 145, 255)
+        let accent = accents[usize::from(!v.dark_mode)];
+        v.selection.bg_fill = accent;
+        v.selection.stroke = Stroke::new(1.0, text_on(accent));
+        // The usual grey of egui is under 4.5:1 on these grounds.
+        v.widgets.noninteractive.fg_stroke.color =
+            Color32::from_gray(if v.dark_mode { 215 } else { 45 });
+        v.weak_text_color = Some(Color32::from_gray(if v.dark_mode { 165 } else { 100 }));
+        v.hyperlink_color = accent;
+        if v.dark_mode && mac() {
+            v.panel_fill = Color32::from_rgb(30, 30, 32);
+            v.window_fill = Color32::from_rgb(40, 40, 43);
+            v.faint_bg_color = Color32::from_rgb(38, 38, 41);
+            v.extreme_bg_color = Color32::from_rgb(38, 38, 41);
+            v.widgets.inactive.weak_bg_fill = Color32::from_rgb(56, 56, 60);
+            v.widgets.hovered.weak_bg_fill = Color32::from_rgb(68, 68, 73);
+        } else if v.dark_mode {
+            v.panel_fill = Color32::from_rgb(39, 39, 39);
+            v.window_fill = Color32::from_rgb(44, 44, 44);
+            v.faint_bg_color = Color32::from_rgb(50, 50, 50);
+            v.extreme_bg_color = Color32::from_rgb(45, 45, 45);
+            v.widgets.inactive.weak_bg_fill = Color32::from_rgb(61, 61, 61);
+            v.widgets.hovered.weak_bg_fill = Color32::from_rgb(69, 69, 69);
         } else {
-            Color32::from_rgb(98, 66, 230)
-        };
-        if v.dark_mode {
-            v.panel_fill = Color32::from_rgb(24, 24, 30);
-            v.window_fill = Color32::from_rgb(34, 34, 42);
-            v.faint_bg_color = Color32::from_rgb(34, 34, 43);
-            v.extreme_bg_color = Color32::from_rgb(17, 17, 22);
-            v.widgets.inactive.weak_bg_fill = Color32::from_rgb(46, 46, 58);
-            v.widgets.hovered.weak_bg_fill = Color32::from_rgb(56, 56, 70);
-        } else {
-            v.panel_fill = Color32::from_rgb(246, 246, 250);
+            v.panel_fill = Color32::from_rgb(249, 249, 250);
             v.window_fill = Color32::WHITE;
             v.faint_bg_color = Color32::WHITE;
-            v.extreme_bg_color = Color32::from_rgb(236, 236, 243);
-            v.widgets.inactive.weak_bg_fill = Color32::from_rgb(232, 232, 240);
-            v.widgets.hovered.weak_bg_fill = Color32::from_rgb(222, 222, 234);
+            v.extreme_bg_color = Color32::from_rgb(255, 255, 255);
+            v.widgets.inactive.weak_bg_fill = Color32::from_rgb(236, 236, 239);
+            v.widgets.hovered.weak_bg_fill = Color32::from_rgb(228, 228, 232);
         }
     });
 }
 
 /// Background of the sidebar and details pane: a shade apart from the main area.
 fn side_fill(v: &egui::Visuals) -> Color32 {
-    if v.dark_mode {
-        Color32::from_rgb(19, 19, 24)
+    if v.dark_mode && mac() {
+        Color32::from_rgb(24, 24, 26)
+    } else if v.dark_mode {
+        Color32::from_rgb(32, 32, 32)
     } else {
-        Color32::from_rgb(237, 237, 244)
+        Color32::from_rgb(243, 243, 243)
     }
 }
 
 fn card_stroke(v: &egui::Visuals) -> Color32 {
     if v.dark_mode {
-        Color32::from_rgb(48, 48, 60)
+        Color32::from_rgb(64, 64, 64)
     } else {
         Color32::from_rgb(222, 222, 232)
     }
 }
 
-/// A stable colour per topic, for the sidebar dots.
-fn topic_color(id: &str) -> Color32 {
-    let hue = id
-        .bytes()
-        .fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32))
-        % 360;
-    egui::ecolor::Hsva::new(hue as f32 / 360.0, 0.55, 0.85, 1.0).into()
-}
-
 impl eframe::App for LauncherApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    #[cfg_attr(not(windows), allow(unused_variables))]
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        #[cfg(windows)]
+        {
+            let color = side_fill(ui.visuals());
+            if self.title_bar != Some(color) {
+                blend_title_bar(frame, color);
+                self.title_bar = Some(color);
+            }
+        }
         let ctx = ui.ctx().clone();
         let mut want_reload = false;
         let mut want_check = false;
@@ -481,6 +632,17 @@ impl eframe::App for LauncherApp {
             {
                 ctx.memory_mut(|m| m.request_focus(search_id));
             }
+            for (key, view) in [
+                (egui::Key::Num1, View::Discover),
+                (egui::Key::Num2, View::Installed),
+                (egui::Key::Num3, View::Updates),
+            ] {
+                if i.consume_key(egui::Modifiers::COMMAND, key) {
+                    self.view = view;
+                    self.query.clear();
+                    self.selected = None;
+                }
+            }
             if i.consume_key(egui::Modifiers::NONE, egui::Key::Escape) {
                 if !self.query.is_empty() {
                     self.query.clear();
@@ -493,38 +655,26 @@ impl eframe::App for LauncherApp {
         let loaded = self.loaded.clone();
         let loaded = loaded.lock().unwrap();
 
-        egui::Panel::top("top")
+        // What the window says about itself: the version on the left, the catalog on the right.
+        egui::Panel::bottom("status")
             .show_separator_line(false)
             .frame(
                 egui::Frame::new()
                     .fill(side_fill(ui.visuals()))
-                    .inner_margin(egui::Margin::symmetric(16, 10)),
+                    .inner_margin(egui::Margin::symmetric(12, 5)),
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.add(
-                        egui::Image::new(egui::include_image!("../assets/icon-128.png"))
-                            .fit_to_exact_size(Vec2::splat(30.0)),
-                    );
-                    ui.label(RichText::new("Rubigo").size(18.0).strong());
-                    ui.add_space(24.0);
-                    let search = egui::TextEdit::singleline(&mut self.query)
-                        .id(search_id)
-                        .hint_text("Search apps…   Ctrl+F")
-                        .margin(vec2(12.0, 7.0))
-                        .desired_width((ui.available_width() - 560.0).clamp(120.0, 460.0));
-                    let resp = ui.add(search);
-                    if resp.changed() && !self.query.is_empty() {
-                        self.selected = None;
-                    }
-                    if !self.query.is_empty()
-                        && ui.small_button("✕").on_hover_text("Clear").clicked()
-                    {
-                        self.query.clear();
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.scope(|ui| {
+                        let line = Stroke::new(1.0, card_stroke(ui.visuals()));
+                        let w = &mut ui.visuals_mut().widgets;
+                        for state in [&mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
+                            state.corner_radius = CornerRadius::same(12);
+                            state.bg_stroke = line;
+                            state.weak_bg_fill = Color32::TRANSPARENT;
+                        }
                         ui.menu_button(
-                            concat!("Rubigo ", env!("CARGO_PKG_VERSION"), "  ▼"),
+                            RichText::new(concat!("v", env!("CARGO_PKG_VERSION"))).small(),
                             |ui| {
                                 ui.set_min_width(190.0);
                                 ui.hyperlink_to(
@@ -540,10 +690,16 @@ impl eframe::App for LauncherApp {
                                 );
                             },
                         );
+                    });
+                    if let Loaded::Ready { warning: Some(w), .. } = &*loaded {
+                        ui.colored_label(AMBER, "Offline: showing the cached catalog")
+                            .on_hover_text(w);
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if self.checked.lock().unwrap().1 {
                             ui.spinner();
                         } else if ui
-                            .button("⟳ Check for updates")
+                            .button(icon_text("\u{E72C}", "⟳", "Check for updates"))
                             .on_hover_text("Rubigo also checks by itself every half hour")
                             .clicked()
                         {
@@ -552,16 +708,16 @@ impl eframe::App for LauncherApp {
                         let host = Platform::current()
                             .map(Platform::label)
                             .unwrap_or("unsupported OS");
-                        ui.weak(format!("{host} · {}", std::env::consts::ARCH));
+                        ui.weak(format!("· {host} · {}", std::env::consts::ARCH));
                         if let Loaded::Ready { catalog, .. } = &*loaded {
                             match catalog.signature {
                                 Some(SignatureStatus::Verified) => {
-                                    ui.weak("· ✔ signed catalog").on_hover_text(
+                                    ui.weak(icon_text("\u{E73E}", "✔", "signed catalog")).on_hover_text(
                                         "index.json carries a valid Rubigo signature",
                                     );
                                 }
                                 Some(SignatureStatus::Skipped) => {
-                                    ui.colored_label(RED, "· unsigned catalog").on_hover_text(
+                                    ui.colored_label(RED, "unsigned catalog").on_hover_text(
                                         "RUBIGO_UNSIGNED_CATALOG is set: the signature was not checked",
                                     );
                                 }
@@ -599,10 +755,6 @@ impl eframe::App for LauncherApp {
             }
             Loaded::Ready { catalog, .. } => catalog,
         };
-        let warning = match &*loaded {
-            Loaded::Ready { warning, .. } => warning.clone(),
-            _ => None,
-        };
 
         let db = self.all.lock().unwrap();
         // Only apps that can be installed here (or already are) are shown at all.
@@ -622,81 +774,78 @@ impl eframe::App for LauncherApp {
                 *unlock.entry(tool).or_default() += 1;
             }
         }
-        let installed_count = shown.iter().filter(|a| db.apps.contains_key(&a.id)).count();
+        // Made for other systems only: not shown, but said.
+        let elsewhere: Vec<&App> = catalog
+            .apps
+            .iter()
+            .filter(|a| {
+                !db.apps.contains_key(&a.id) && !a.installers.iter().any(|i| i.matches_host())
+            })
+            .collect();
         let update_count = shown.iter().filter(|a| has_update(a, &db)).count();
 
         let mut go: Option<View> = None;
         let mut self_update: Option<(String, LauncherFile)> = None;
-        egui::Panel::left("nav")
-            .resizable(false)
-            .exact_size(214.0)
+        egui::Panel::top("nav")
             .show_separator_line(false)
             .frame(
                 egui::Frame::new()
                     .fill(side_fill(ui.visuals()))
-                    .inner_margin(egui::Margin::symmetric(10, 8)),
+                    .inner_margin(egui::Margin::symmetric(12, 4)),
             )
             .show(ui, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    if let Some(rel) = selfupdate::available(catalog) {
-                        self_update = rubigo_update(ui, rel, &self.self_job, &self.jobs);
-                    }
-                    section_label(ui, "LIBRARY");
-                    if nav_item(
-                        ui,
-                        self.view == View::Discover,
-                        ACCENT,
-                        "Discover",
-                        Some(shown.len()),
-                    ) {
-                        go = Some(View::Discover);
-                    }
-                    if nav_item(
-                        ui,
-                        self.view == View::Installed,
-                        GREEN,
-                        "Installed",
-                        Some(installed_count),
-                    ) {
-                        go = Some(View::Installed);
-                    }
-                    // Kept while it is open, or the last update would pull the page away.
-                    if (update_count > 0 || self.view == View::Updates)
-                        && nav_item(
-                            ui,
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let discover = matches!(self.view, View::Discover | View::Topic(_));
+                    for (view, open, icon, label, n) in [
+                        (View::Discover, discover, "\u{E719}", "Discover", 0),
+                        (
+                            View::Installed,
+                            self.view == View::Installed,
+                            "\u{E71D}",
+                            "Installed",
+                            0,
+                        ),
+                        (
+                            View::Updates,
                             self.view == View::Updates,
-                            AMBER,
+                            "\u{E896}",
                             "Updates",
-                            Some(update_count),
-                        )
+                            update_count,
+                        ),
+                    ] {
+                        if tab(ui, open, icon, label, n) {
+                            go = Some(view);
+                        }
+                    }
+                    // The search in the middle of the window, like the title bars of Windows 11.
+                    let window = ui.max_rect();
+                    let width = (window.width() * 0.34).clamp(180.0, 420.0);
+                    let left = window.center().x - width / 2.0;
+                    ui.add_space((left - ui.cursor().left()).max(16.0));
+                    let search = egui::TextEdit::singleline(&mut self.query)
+                        .id(search_id)
+                        .hint_text(if mac() {
+                            "Search apps…   ⌘F"
+                        } else {
+                            "Search apps…   Ctrl+F"
+                        })
+                        .margin(vec2(12.0, 6.0))
+                        .desired_width(width);
+                    let resp = ui.add(search);
+                    if resp.changed() && !self.query.is_empty() {
+                        self.selected = None;
+                    }
+                    if !self.query.is_empty()
+                        && ui.small_button("✕").on_hover_text("Clear").clicked()
                     {
-                        go = Some(View::Updates);
-                    }
-                    ui.add_space(10.0);
-                    section_label(ui, "CATEGORIES");
-                    for t in &catalog.topics {
-                        let n = shown.iter().filter(|a| a.topics.contains(&t.id)).count();
-                        if n == 0 {
-                            continue;
-                        }
-                        let sel = self.view == View::Topic(t.id.clone());
-                        if nav_item(ui, sel, topic_color(&t.id), &t.name, Some(n)) {
-                            go = Some(View::Topic(t.id.clone()));
-                        }
-                    }
-                    ui.add_space(14.0);
-                    let mut tools: Vec<_> = unlock.iter().collect();
-                    tools.sort();
-                    for (tool, n) in tools {
-                        hint_box(
-                            ui,
-                            &format!("Install {} to get {n} more apps.", tool_name(tool)),
-                        );
-                    }
-                    if let Some(w) = &warning {
-                        hint_box(ui, "Offline: showing the cached catalog.").on_hover_text(w);
+                        self.query.clear();
                     }
                 });
+                if let Some(rel) = selfupdate::available(catalog) {
+                    ui.add_space(4.0);
+                    self_update = rubigo_update(ui, rel, &self.self_job, &self.jobs);
+                }
             });
 
         if let Some((version, file)) = self_update {
@@ -760,11 +909,14 @@ impl eframe::App for LauncherApp {
                         View::Discover => (
                             "Discover".to_owned(),
                             format!(
-                                "{} open-source apps ready to install on {}",
+                                "{} open-source apps that work on this {}{}",
                                 shown.len(),
-                                Platform::current()
-                                    .map(Platform::label)
-                                    .unwrap_or("this system"),
+                                this_computer(),
+                                match elsewhere.len() {
+                                    0 => String::new(),
+                                    1 => " · 1 made for other systems is hidden".to_owned(),
+                                    n => format!(" · {n} made for other systems are hidden"),
+                                }
                             ),
                         ),
                         View::Installed => (
@@ -803,9 +955,16 @@ impl eframe::App for LauncherApp {
                     .filter(|a| a.matches_query(self.query.trim()))
                     .collect();
 
-                ui.label(RichText::new(title).size(26.0).strong());
+                ui.label(RichText::new(title).font(semibold(26.0)).strong());
                 if !subtitle.is_empty() {
                     ui.weak(subtitle);
+                }
+                if !searching && matches!(self.view, View::Discover | View::Topic(_)) {
+                    ui.add_space(8.0);
+                    if let Some(view) = topic_row(ui, catalog, &shown, &self.view) {
+                        self.view = view;
+                        self.selected = None;
+                    }
                 }
                 if !searching && self.view == View::Updates {
                     if self.queue.is_empty() && !apps.is_empty() {
@@ -847,8 +1006,26 @@ impl eframe::App for LauncherApp {
                             }
                         } else if searching {
                             ui.label(RichText::new("No apps match your search").size(17.0));
+                            for a in elsewhere
+                                .iter()
+                                .filter(|a| a.matches_query(self.query.trim()))
+                                .take(5)
+                            {
+                                ui.weak(format!(
+                                    "{} exists, but only for {}",
+                                    a.name,
+                                    platform_names(a)
+                                ));
+                            }
                         } else if self.view == View::Updates {
-                            ui.label(RichText::new("✔ Everything is up to date").size(17.0));
+                            ui.label(
+                                RichText::new(icon_text(
+                                    "\u{E73E}",
+                                    "✔",
+                                    "Everything is up to date",
+                                ))
+                                .size(17.0),
+                            );
                         } else if self.view == View::Installed {
                             ui.label(RichText::new("Nothing installed yet").size(17.0));
                             ui.add_space(6.0);
@@ -889,6 +1066,14 @@ impl eframe::App for LauncherApp {
                                     }
                                 }
                             });
+                        }
+                        let mut tools: Vec<_> = unlock.iter().collect();
+                        tools.sort();
+                        for (tool, n) in tools {
+                            hint_box(
+                                ui,
+                                &format!("Install {} to get {n} more apps.", tool_name(tool)),
+                            );
                         }
                         ui.add_space(8.0);
                     });
@@ -970,6 +1155,21 @@ impl eframe::App for LauncherApp {
     }
 }
 
+/// "Windows PC", "Mac" or "Linux computer".
+fn this_computer() -> &'static str {
+    match Platform::current() {
+        Some(Platform::Windows) => "Windows PC",
+        Some(Platform::Macos) => "Mac",
+        Some(Platform::Linux) => "Linux computer",
+        None => "computer",
+    }
+}
+
+fn platform_names(app: &App) -> String {
+    let names: Vec<_> = app.platforms().iter().map(|p| p.label()).collect();
+    names.join(", ")
+}
+
 fn tool_name(tool: &str) -> &str {
     match tool {
         "flatpak" => "Flatpak",
@@ -990,54 +1190,109 @@ fn section_label(ui: &mut egui::Ui, text: &str) {
     ui.add_space(2.0);
 }
 
-/// A full-width sidebar entry: icon, label and a count on the right.
-fn nav_item(
-    ui: &mut egui::Ui,
-    selected: bool,
-    dot: Color32,
-    label: &str,
-    count: Option<usize>,
-) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
-    let v = ui.visuals();
-    let painter = ui.painter();
-    if selected {
-        painter.rect_filled(rect, 8, ACCENT);
-    } else if resp.hovered() {
-        painter.rect_filled(rect, 8, v.widgets.hovered.weak_bg_fill);
-    }
-    let fg = if selected {
-        Color32::WHITE
+/// A page in the bar at the top: its name, how many things wait there, a line under the open one.
+fn tab(ui: &mut egui::Ui, open: bool, icon: &str, label: &str, n: usize) -> bool {
+    let v = ui.visuals().clone();
+    let color = if open {
+        v.strong_text_color()
     } else {
         v.text_color()
     };
-    painter.circle_filled(
-        rect.left_center() + vec2(18.0, 0.0),
-        4.5,
-        if selected { Color32::WHITE } else { dot },
+    let font = if open {
+        semibold(14.0)
+    } else {
+        FontId::proportional(14.0)
+    };
+    let text = ui.painter().layout_no_wrap(
+        match icon_font() {
+            Some(_) => format!("{icon}   {label}"),
+            None => label.to_owned(),
+        },
+        font,
+        color,
     );
-    painter.text(
-        rect.left_center() + vec2(34.0, 0.0),
-        Align2::LEFT_CENTER,
-        label,
-        FontId::proportional(14.0),
-        fg,
-    );
-    if let Some(n) = count {
-        painter.text(
-            rect.right_center() - vec2(12.0, 0.0),
-            Align2::RIGHT_CENTER,
-            n.to_string(),
-            FontId::proportional(12.0),
-            if selected {
-                Color32::from_white_alpha(200)
-            } else {
-                v.weak_text_color()
-            },
+    let count = (n > 0).then(|| {
+        ui.painter()
+            .layout_no_wrap(n.to_string(), semibold(11.5), Color32::BLACK)
+    });
+    let badge = count.as_ref().map_or(0.0, |c| c.size().x + 12.0);
+    let width = text.size().x + 24.0 + if n > 0 { badge + 6.0 } else { 0.0 };
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 36.0), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, open, label));
+    let painter = ui.painter();
+    if resp.hovered() || resp.has_focus() || (open && mac()) {
+        painter.rect_filled(
+            rect.shrink2(vec2(0.0, 3.0)),
+            5,
+            v.widgets.inactive.weak_bg_fill,
         );
+    }
+    let mid = rect.center().y;
+    let size = text.size();
+    painter.galley(pos2(rect.left() + 12.0, mid - size.y / 2.0), text, color);
+    if let Some(count) = count {
+        let left = rect.left() + 12.0 + size.x + 6.0;
+        let pill = Rect::from_min_size(pos2(left, mid - 8.0), vec2(badge, 16.0));
+        painter.rect_filled(pill, 8, AMBER);
+        painter.galley(pill.center() - count.size() / 2.0, count, Color32::BLACK);
+    }
+    if open && !mac() {
+        let line = Rect::from_center_size(
+            pos2(rect.left() + 12.0 + size.x / 2.0, rect.bottom() - 2.5),
+            vec2(18.0, 3.0),
+        );
+        painter.rect_filled(line, 2, accent(&v));
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
         .clicked()
+}
+
+/// The categories, side by side. Returns the page of the one that was clicked; the open one leads
+/// back to all the apps.
+fn topic_row(ui: &mut egui::Ui, catalog: &Catalog, shown: &[&App], view: &View) -> Option<View> {
+    let mut go = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+        for t in &catalog.topics {
+            let n = shown.iter().filter(|a| a.topics.contains(&t.id)).count();
+            if n == 0 {
+                continue;
+            }
+            let open = matches!(view, View::Topic(id) if id == &t.id);
+            let v = ui.visuals();
+            let (fill, line) = if open {
+                (accent(v).gamma_multiply(0.25), accent(v))
+            } else {
+                (v.faint_bg_color, card_stroke(v))
+            };
+            let mut text = egui::text::LayoutJob::default();
+            let font = FontId::proportional(13.0);
+            text.append(
+                &t.name,
+                0.0,
+                TextFormat::simple(font.clone(), v.text_color()),
+            );
+            text.append(
+                &n.to_string(),
+                7.0,
+                TextFormat::simple(font, v.weak_text_color()),
+            );
+            let button = egui::Button::new(text)
+                .fill(fill)
+                .stroke(Stroke::new(1.0, line));
+            let clicked = ui
+                .add(button)
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked();
+            if clicked {
+                go = Some(match open {
+                    true => View::Discover,
+                    false => View::Topic(t.id.clone()),
+                });
+            }
+        }
+    });
+    go
 }
 
 fn hint_box(ui: &mut egui::Ui, text: &str) -> egui::Response {
@@ -1060,8 +1315,9 @@ fn rubigo_update(
     jobs: &Mutex<HashMap<String, Job>>,
 ) -> Option<(String, LauncherFile)> {
     let mut start = None;
+    let color = accent(ui.visuals());
     egui::Frame::new()
-        .fill(ACCENT.gamma_multiply(0.16))
+        .fill(color.gamma_multiply(0.16))
         .corner_radius(8)
         .inner_margin(egui::Margin::symmetric(10, 8))
         .show(ui, |ui| {
@@ -1095,21 +1351,33 @@ fn rubigo_update(
 }
 
 fn accent_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    let color = accent(ui.visuals());
     ui.add(
-        egui::Button::new(RichText::new(text).color(Color32::WHITE).strong())
-            .fill(ACCENT)
-            .corner_radius(14)
+        egui::Button::new(RichText::new(text).color(text_on(color)).strong())
+            .fill(color)
+            .corner_radius(round())
             .min_size(vec2(84.0, 28.0)),
     )
     .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-fn outline_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
+fn plain_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    let line = card_stroke(ui.visuals());
     ui.add(
-        egui::Button::new(RichText::new(text).color(ACCENT).strong())
+        egui::Button::new(text)
+            .stroke(Stroke::new(1.0, line))
+            .min_size(vec2(76.0, 28.0)),
+    )
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn outline_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    let color = accent(ui.visuals());
+    ui.add(
+        egui::Button::new(RichText::new(text).color(color).strong())
             .fill(Color32::TRANSPARENT)
-            .stroke(Stroke::new(1.0, ACCENT))
-            .corner_radius(14)
+            .stroke(Stroke::new(1.0, color))
+            .corner_radius(round())
             .min_size(vec2(72.0, 28.0)),
     )
     .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -1164,13 +1432,16 @@ fn maturity_filter(ui: &mut egui::Ui, apps: &[&App], hidden: &mut HashSet<String
             } else {
                 (weak, Color32::TRANSPARENT, weak.gamma_multiply(0.5))
             };
-            let mark = if on { "✔ " } else { "" };
+            let mark = match on {
+                true => icon_text("\u{E73E}", "✔", ""),
+                false => String::new(),
+            };
             let resp = ui
                 .add(
                     egui::Button::new(RichText::new(format!("{mark}{label}  {n}")).color(text))
                         .fill(fill)
                         .stroke(Stroke::new(1.0, line))
-                        .corner_radius(14)
+                        .corner_radius(round())
                         .min_size(vec2(72.0, 28.0)),
                 )
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -1190,7 +1461,7 @@ fn maturity_filter(ui: &mut egui::Ui, apps: &[&App], hidden: &mut HashSet<String
 fn chip(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
     egui::Frame::new()
         .fill(color.gamma_multiply(0.16))
-        .corner_radius(10)
+        .corner_radius(4)
         .inner_margin(egui::Margin::symmetric(8, 2))
         .show(ui, |ui| {
             ui.label(RichText::new(text).size(11.5).color(color));
@@ -1256,19 +1527,19 @@ fn card(
     let v = ui.visuals().clone();
     let hovered = ui.rect_contains_pointer(rect);
     let stroke = if is_sel {
-        Stroke::new(2.0, ACCENT)
+        Stroke::new(2.0, accent(&v))
     } else if hovered {
-        Stroke::new(1.0, ACCENT.gamma_multiply(0.7))
+        Stroke::new(1.0, accent(&v).gamma_multiply(0.7))
     } else {
         Stroke::new(1.0, card_stroke(&v))
     };
     let fill = if hovered && !is_sel {
-        v.faint_bg_color.lerp_to_gamma(ACCENT, 0.04)
+        v.faint_bg_color.lerp_to_gamma(accent(&v), 0.04)
     } else {
         v.faint_bg_color
     };
     ui.painter()
-        .rect(rect, 14, fill, stroke, StrokeKind::Inside);
+        .rect(rect, round_card(), fill, stroke, StrokeKind::Inside);
 
     let inner = rect.shrink(14.0);
     // Children, not scopes: a scope would move the cursor back inside the tile, and the next tile
@@ -1291,8 +1562,10 @@ fn card(
                         }
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                             ui.add(
-                                egui::Label::new(RichText::new(&app.name).size(16.0).strong())
-                                    .truncate(),
+                                egui::Label::new(
+                                    RichText::new(&app.name).font(semibold(15.0)).strong(),
+                                )
+                                .truncate(),
                             );
                         });
                     });
@@ -1350,17 +1623,29 @@ fn details(
         ui.add_space(6.0);
         ui.vertical(|ui| {
             ui.add_space(8.0);
-            ui.label(RichText::new(&app.name).size(24.0).strong());
+            ui.label(RichText::new(&app.name).font(semibold(24.0)).strong());
             if !app.developer.is_empty() {
                 ui.weak(&app.developer);
             }
             if db.apps.contains_key(&app.id) {
-                ui.colored_label(GREEN, "✔ Installed");
+                ui.colored_label(GREEN, icon_text("\u{E73E}", "✔", "Installed"));
             }
         });
     });
     ui.add_space(12.0);
     ui.horizontal(|ui| action_buttons(ui, app, db, jobs, action, launch, true));
+    if !install::candidates(app).is_empty() {
+        ui.add_space(6.0);
+        ui.colored_label(
+            GREEN,
+            icon_text(
+                "\u{E73E}",
+                "✔",
+                &format!("Works on this {}", this_computer()),
+            ),
+        )
+        .on_hover_text(format!("Available for {}", platform_names(app)));
+    }
     if let Some(job) = jobs.lock().unwrap().get(&app.id)
         && let Some(err) = &job.error
         && !job.running
@@ -1384,12 +1669,13 @@ fn details(
         ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
         maturity_chip(ui, app.maturity.as_ref(), true);
         for t in &app.topics {
-            chip(ui, topic_name(catalog, t), ACCENT);
+            let color = accent(ui.visuals());
+            chip(ui, topic_name(catalog, t), color);
         }
         chip(ui, &app.license, ui.visuals().weak_text_color());
     });
     ui.add_space(12.0);
-    ui.label(RichText::new(&app.summary).size(15.0).strong());
+    ui.label(RichText::new(&app.summary).font(semibold(15.0)).strong());
     for para in app
         .description
         .split("\n\n")
@@ -1419,13 +1705,7 @@ fn details(
             ui.label(&app.license);
             ui.end_row();
             ui.weak("Platforms");
-            ui.label(
-                app.platforms()
-                    .iter()
-                    .map(|p| p.label())
-                    .collect::<Vec<_>>()
-                    .join(", "),
-            );
+            ui.label(platform_names(app));
             ui.end_row();
             if app
                 .installers
@@ -1458,7 +1738,7 @@ fn details(
                 }
                 if let Some(inst) = install::update_for(app, rec) {
                     ui.weak("Update");
-                    ui.colored_label(ACCENT, install::pinned_version(inst));
+                    ui.colored_label(accent(ui.visuals()), install::pinned_version(inst));
                     ui.end_row();
                 }
             } else if let Some(inst) = install::candidates(app).first() {
@@ -1646,12 +1926,13 @@ fn action_buttons(
     if let Some(job) = jobs.lock().unwrap().get(&app.id).filter(|j| j.running) {
         match job.progress {
             Some(p) => {
+                let color = accent(ui.visuals());
                 ui.add(
                     egui::ProgressBar::new(p)
                         .desired_width(if full { 200.0 } else { 120.0 })
                         .desired_height(8.0)
                         .corner_radius(4)
-                        .fill(ACCENT),
+                        .fill(color),
                 );
                 ui.weak(format!("{:.0}%", p * 100.0));
             }
@@ -1682,8 +1963,10 @@ fn action_buttons(
         if !rec.run.is_empty() {
             let open = if update.is_some() {
                 outline_button(ui, "Open")
-            } else {
+            } else if full {
                 accent_button(ui, "Open")
+            } else {
+                plain_button(ui, "Open")
             };
             if open.clicked() {
                 *launch = Some(app.id.clone());
@@ -1693,7 +1976,7 @@ fn action_buttons(
             let remove = ui
                 .add(
                     egui::Button::new(RichText::new("Remove").color(RED))
-                        .corner_radius(14)
+                        .corner_radius(round())
                         .stroke(Stroke::new(1.0, RED.gamma_multiply(0.6)))
                         .fill(Color32::TRANSPARENT)
                         .min_size(vec2(72.0, 28.0)),
@@ -1703,9 +1986,15 @@ fn action_buttons(
                 *action = Some((app.clone(), Op::Remove));
             }
         } else if rec.run.is_empty() && update.is_none() {
-            ui.colored_label(GREEN, "✔ Installed");
+            ui.colored_label(GREEN, icon_text("\u{E73E}", "✔", "Installed"));
         }
-    } else if accent_button(ui, "Install").clicked() {
+    } else if match full {
+        true => accent_button(ui, "Install"),
+        // Fifty purple buttons on one page say nothing: the colour is for the page of the app.
+        false => plain_button(ui, "Install"),
+    }
+    .clicked()
+    {
         *action = Some((app.clone(), Op::Install));
     }
 }

@@ -3519,6 +3519,7 @@ dependencies = [
  "hex",
  "minisign-verify",
  "open",
+ "raw-window-handle",
  "regex",
  "reqwest",
  "serde",
@@ -3527,6 +3528,7 @@ dependencies = [
  "tar",
  "tempfile",
  "windows-registry",
+ "windows-sys 0.61.2",
  "winresource",
  "zip",
 ]
