@@ -1,6 +1,6 @@
 //! egui front end.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -75,6 +75,7 @@ enum Loaded {
 enum View {
     Discover,
     Installed,
+    Updates,
     Topic(String),
 }
 
@@ -95,6 +96,10 @@ pub struct LauncherApp {
     view: View,
     query: String,
     selected: Option<String>,
+    /// What "Update all" still has to do. One at a time: Windows refuses two setups at once.
+    queue: VecDeque<String>,
+    /// The maturities the user chose to hide.
+    hidden: HashSet<String>,
     /// The update of Rubigo itself, once started.
     self_job: Arc<Mutex<Option<Job>>>,
 }
@@ -116,6 +121,8 @@ impl LauncherApp {
             view: View::Discover,
             query: String::new(),
             selected: None,
+            queue: VecDeque::new(),
+            hidden: HashSet::new(),
             self_job: Arc::default(),
         };
         app.reload(&cc.egui_ctx);
@@ -156,7 +163,11 @@ impl LauncherApp {
             match crate::catalog::load(&source) {
                 Ok((catalog, warning)) => {
                     let merged = found::merge(&db.lock().unwrap().clone(), &catalog.apps);
-                    let updates = updates(&catalog.apps, &merged);
+                    let updates = catalog
+                        .apps
+                        .iter()
+                        .filter(|a| has_update(a, &merged))
+                        .count();
                     let new = selfupdate::available(&catalog).map(|r| r.version.clone());
                     let mut told = announced.lock().unwrap();
                     if let Some(version) = new.filter(|v| asked || told.as_ref() != Some(v)) {
@@ -368,15 +379,11 @@ fn rescan(loaded: &Mutex<Loaded>, db: &Mutex<Db>, all: &Mutex<Db>) {
     *all.lock().unwrap() = merged;
 }
 
-/// How many installed apps have a newer version in the catalog.
-fn updates(apps: &[App], db: &Db) -> usize {
-    apps.iter()
-        .filter(|a| {
-            db.apps
-                .get(&a.id)
-                .is_some_and(|rec| install::update_for(a, rec).is_some())
-        })
-        .count()
+/// Is this app installed, with a newer version in the catalog?
+fn has_update(app: &App, db: &Db) -> bool {
+    db.apps
+        .get(&app.id)
+        .is_some_and(|rec| install::update_for(app, rec).is_some())
 }
 
 fn setup_style(ctx: &egui::Context) {
@@ -520,11 +527,6 @@ impl eframe::App for LauncherApp {
                             concat!("Rubigo ", env!("CARGO_PKG_VERSION"), "  ▼"),
                             |ui| {
                                 ui.set_min_width(190.0);
-                                if ui.button("Check for updates").clicked() {
-                                    want_check = true;
-                                    ui.close();
-                                }
-                                ui.separator();
                                 ui.hyperlink_to(
                                     "What's new in this version",
                                     concat!(
@@ -621,7 +623,7 @@ impl eframe::App for LauncherApp {
             }
         }
         let installed_count = shown.iter().filter(|a| db.apps.contains_key(&a.id)).count();
-        let update_count = updates(&catalog.apps, &db);
+        let update_count = shown.iter().filter(|a| has_update(a, &db)).count();
 
         let mut go: Option<View> = None;
         let mut self_update: Option<(String, LauncherFile)> = None;
@@ -658,6 +660,18 @@ impl eframe::App for LauncherApp {
                     ) {
                         go = Some(View::Installed);
                     }
+                    // Kept while it is open, or the last update would pull the page away.
+                    if (update_count > 0 || self.view == View::Updates)
+                        && nav_item(
+                            ui,
+                            self.view == View::Updates,
+                            AMBER,
+                            "Updates",
+                            Some(update_count),
+                        )
+                    {
+                        go = Some(View::Updates);
+                    }
                     ui.add_space(10.0);
                     section_label(ui, "CATEGORIES");
                     for t in &catalog.topics {
@@ -671,20 +685,6 @@ impl eframe::App for LauncherApp {
                         }
                     }
                     ui.add_space(14.0);
-                    if update_count > 0
-                        && hint_box(
-                            ui,
-                            &match update_count {
-                                1 => "1 update available.".to_owned(),
-                                n => format!("{n} updates available."),
-                            },
-                        )
-                        .interact(Sense::click())
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .clicked()
-                    {
-                        go = Some(View::Installed);
-                    }
                     let mut tools: Vec<_> = unlock.iter().collect();
                     tools.sort();
                     for (tool, n) in tools {
@@ -769,12 +769,14 @@ impl eframe::App for LauncherApp {
                         ),
                         View::Installed => (
                             "Installed".to_owned(),
+                            "The apps of this catalog that are on your computer".to_owned(),
+                        ),
+                        View::Updates => (
+                            "Updates".to_owned(),
                             match update_count {
-                                0 => "The apps of this catalog that are on your computer".to_owned(),
-                                1 => "The apps of this catalog that are on your computer, 1 update available".to_owned(),
-                                n => {
-                                    format!("The apps of this catalog that are on your computer, {n} updates available")
-                                }
+                                0 => "Everything is up to date".to_owned(),
+                                1 => "1 app has a newer version".to_owned(),
+                                n => format!("{n} apps have a newer version"),
                             },
                         ),
                         View::Topic(id) => catalog
@@ -785,7 +787,7 @@ impl eframe::App for LauncherApp {
                             .unwrap_or_default(),
                     }
                 };
-                let apps: Vec<&App> = shown
+                let mut apps: Vec<&App> = shown
                     .iter()
                     .copied()
                     .filter(|a| {
@@ -794,6 +796,7 @@ impl eframe::App for LauncherApp {
                             || match &self.view {
                                 View::Discover => true,
                                 View::Installed => db.apps.contains_key(&a.id),
+                                View::Updates => has_update(a, &db),
                                 View::Topic(t) => a.topics.iter().any(|x| x == t),
                             }
                     })
@@ -804,13 +807,48 @@ impl eframe::App for LauncherApp {
                 if !subtitle.is_empty() {
                     ui.weak(subtitle);
                 }
+                if !searching && self.view == View::Updates {
+                    if self.queue.is_empty() && !apps.is_empty() {
+                        ui.add_space(6.0);
+                        if accent_button(ui, "Update all").clicked() {
+                            self.queue = apps.iter().map(|a| a.id.clone()).collect();
+                        }
+                    } else if !self.queue.is_empty() {
+                        ui.add_space(6.0);
+                        if ui
+                            .button("Stop after this one")
+                            .on_hover_text(format!("{} still waiting", self.queue.len()))
+                            .clicked()
+                        {
+                            self.queue.clear();
+                        }
+                    }
+                } else if searching || self.view != View::Installed {
+                    // What the user already has is never hidden from its own page.
+                    maturity_filter(ui, &apps, &mut self.hidden);
+                    apps.retain(|a| {
+                        a.maturity
+                            .as_ref()
+                            .is_none_or(|m| !self.hidden.contains(&m.level))
+                    });
+                }
                 ui.add_space(12.0);
 
                 if apps.is_empty() {
                     ui.vertical_centered(|ui| {
                         ui.add_space(ui.available_height() * 0.25);
-                        if searching {
+                        if !self.hidden.is_empty()
+                            && (searching || !matches!(self.view, View::Installed | View::Updates))
+                        {
+                            ui.label(RichText::new("Your filters hide everything here").size(17.0));
+                            ui.add_space(6.0);
+                            if accent_button(ui, "Show all").clicked() {
+                                self.hidden.clear();
+                            }
+                        } else if searching {
                             ui.label(RichText::new("No apps match your search").size(17.0));
+                        } else if self.view == View::Updates {
+                            ui.label(RichText::new("✔ Everything is up to date").size(17.0));
                         } else if self.view == View::Installed {
                             ui.label(RichText::new("Nothing installed yet").size(17.0));
                             ui.add_space(6.0);
@@ -833,12 +871,7 @@ impl eframe::App for LauncherApp {
                         ui.spacing_mut().item_spacing = vec2(GAP, GAP);
                         for row in apps.chunks(cols) {
                             ui.horizontal(|ui| {
-                                // The tiles' inner scopes upset item spacing, so space them by hand.
-                                ui.spacing_mut().item_spacing.x = 0.0;
-                                for (i, app) in row.iter().enumerate() {
-                                    if i > 0 {
-                                        ui.add_space(GAP);
-                                    }
+                                for app in row {
                                     let is_sel = self.selected.as_deref() == Some(app.id.as_str());
                                     if card(
                                         ui,
@@ -888,6 +921,13 @@ impl eframe::App for LauncherApp {
             }
         }
 
+        self.queue
+            .retain(|id| shown.iter().any(|a| &a.id == id && has_update(a, &db)));
+        let next_update = self
+            .queue
+            .front()
+            .and_then(|id| shown.iter().find(|a| &a.id == id))
+            .map(|a| (*a).clone());
         let launch_result = launch.and_then(|id| {
             let rec = db.apps.get(&id)?;
             let name = shown.iter().find(|a| a.id == id).map(|a| a.name.clone());
@@ -900,6 +940,14 @@ impl eframe::App for LauncherApp {
         }
         if close_details {
             self.selected = None;
+        }
+        // "Update all": the next one starts when nothing else runs.
+        if action.is_none()
+            && !self.jobs.lock().unwrap().values().any(|j| j.running)
+            && let Some(app) = next_update
+        {
+            self.queue.pop_front();
+            self.start(&ctx, &app, Op::Update);
         }
         if let Some((app, op)) = action {
             self.selected = Some(app.id.clone());
@@ -1056,6 +1104,17 @@ fn accent_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+fn outline_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(RichText::new(text).color(ACCENT).strong())
+            .fill(Color32::TRANSPARENT)
+            .stroke(Stroke::new(1.0, ACCENT))
+            .corner_radius(14)
+            .min_size(vec2(72.0, 28.0)),
+    )
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 /// "Proven" or "Early", with what it means on hover. False when there is nothing to show.
 fn maturity_chip(ui: &mut egui::Ui, maturity: Option<&Maturity>, full: bool) -> bool {
     let Some((m, label)) = maturity.and_then(|m| Some((m, m.label()?))) else {
@@ -1072,6 +1131,59 @@ fn maturity_chip(ui: &mut egui::Ui, maturity: Option<&Maturity>, full: bool) -> 
     };
     chip(ui, &text, color).on_hover_text(format!("{} Since {}.", m.meaning(), m.since));
     true
+}
+
+/// One button per maturity found in `apps`, with its count. A click hides those apps, or shows them
+/// again.
+fn maturity_filter(ui: &mut egui::Ui, apps: &[&App], hidden: &mut HashSet<String>) {
+    let kinds: Vec<_> = [
+        ("proven", "Proven", GREEN),
+        ("early", "Early", AMBER),
+        ("sleeping", "Sleeping", RED),
+    ]
+    .into_iter()
+    .filter_map(|(level, label, color)| {
+        let n = apps
+            .iter()
+            .filter(|a| a.maturity.as_ref().is_some_and(|m| m.level == level))
+            .count();
+        (n > 0).then_some((level, label, color, n))
+    })
+    .collect();
+    if kinds.is_empty() {
+        return;
+    }
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        for (level, label, color, n) in kinds {
+            let on = !hidden.contains(level);
+            let weak = ui.visuals().weak_text_color();
+            let (text, fill, line) = if on {
+                (color, color.gamma_multiply(0.16), color)
+            } else {
+                (weak, Color32::TRANSPARENT, weak.gamma_multiply(0.5))
+            };
+            let mark = if on { "✔ " } else { "" };
+            let resp = ui
+                .add(
+                    egui::Button::new(RichText::new(format!("{mark}{label}  {n}")).color(text))
+                        .fill(fill)
+                        .stroke(Stroke::new(1.0, line))
+                        .corner_radius(14)
+                        .min_size(vec2(72.0, 28.0)),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(if on {
+                    "Click to hide them"
+                } else {
+                    "Click to show them"
+                });
+            if resp.clicked() && !hidden.remove(level) {
+                hidden.insert(level.to_owned());
+            }
+        }
+    });
 }
 
 /// A small rounded label, tinted with `color`.
@@ -1159,68 +1271,65 @@ fn card(
         .rect(rect, 14, fill, stroke, StrokeKind::Inside);
 
     let inner = rect.shrink(14.0);
-    ui.scope_builder(
-        UiBuilder::new()
-            .max_rect(inner)
-            .layout(Layout::top_down(Align::Min)),
-        |ui| {
-            ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
-            ui.horizontal(|ui| {
-                icon(ui, app, 48.0);
-                ui.vertical(|ui| {
-                    ui.add_space(2.0);
-                    ui.horizontal(|ui| {
-                        // The version first, on the right: a long name is cut, never the version.
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if let Some(version) = card_version(app, db) {
-                                ui.weak(RichText::new(version).small());
-                            }
-                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                ui.add(
-                                    egui::Label::new(RichText::new(&app.name).size(16.0).strong())
-                                        .truncate(),
-                                );
-                            });
+    // Children, not scopes: a scope would move the cursor back inside the tile, and the next tile
+    // would touch this one.
+    let top = UiBuilder::new()
+        .max_rect(inner)
+        .layout(Layout::top_down(Align::Min));
+    {
+        let ui = &mut ui.new_child(top);
+        ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+        ui.horizontal(|ui| {
+            icon(ui, app, 48.0);
+            ui.vertical(|ui| {
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    // The version first, on the right: a long name is cut, never the version.
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if let Some(version) = card_version(app, db) {
+                            ui.weak(RichText::new(version).small());
+                        }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add(
+                                egui::Label::new(RichText::new(&app.name).size(16.0).strong())
+                                    .truncate(),
+                            );
                         });
                     });
-                    let by = if app.developer.is_empty() {
-                        app.license.clone()
-                    } else {
-                        format!("{} · {}", app.developer, app.license)
-                    };
-                    ui.add(egui::Label::new(RichText::new(by).small().weak()).truncate());
                 });
+                let by = if app.developer.is_empty() {
+                    app.license.clone()
+                } else {
+                    format!("{} · {}", app.developer, app.license)
+                };
+                ui.add(egui::Label::new(RichText::new(by).small().weak()).truncate());
             });
-            ui.add_space(4.0);
-            let summary = clamped(ui, &app.summary, 2, 13.0, v.text_color());
-            ui.add(egui::Label::new(summary).selectable(false));
-        },
-    );
+        });
+        ui.add_space(4.0);
+        let summary = clamped(ui, &app.summary, 2, 13.0, v.text_color());
+        ui.add(egui::Label::new(summary).selectable(false));
+    }
 
     let bottom = Rect::from_min_max(pos2(inner.left(), inner.bottom() - 28.0), inner.max);
-    ui.scope_builder(
-        UiBuilder::new()
-            .max_rect(bottom)
-            .layout(Layout::left_to_right(Align::Center)),
-        |ui| {
-            if app.flaws.iter().any(Flaw::serious) {
-                chip(ui, "⚠ Security flaw", RED);
-            } else if maturity_chip(ui, app.maturity.as_ref(), false) {
-                // Said it all: no room for more next to Open and Update.
-            } else if let Some(t) = app.topics.first()
+    let foot = UiBuilder::new()
+        .max_rect(bottom)
+        .layout(Layout::left_to_right(Align::Center));
+    {
+        let ui = &mut ui.new_child(foot);
+        if app.flaws.iter().any(Flaw::serious) {
+            chip(ui, "⚠ Security flaw", RED);
+        } else if maturity_chip(ui, app.maturity.as_ref(), false) {
+            // Said it all: no room for more next to Open and Update.
+        } else if let Some(t) = app.topics.first()
                 // Open and Update need the room of a long topic name.
-                && db
-                    .apps
-                    .get(&app.id)
-                    .is_none_or(|rec| install::update_for(app, rec).is_none())
-            {
-                chip(ui, topic_name(catalog, t), v.weak_text_color());
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                action_buttons(ui, app, db, jobs, action, launch, false);
-            });
-        },
-    );
+                && !has_update(app, db)
+        {
+            chip(ui, topic_name(catalog, t), v.weak_text_color());
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            action_buttons(ui, app, db, jobs, action, launch, false);
+        });
+    }
 
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
         .clicked()
@@ -1558,27 +1667,26 @@ fn action_buttons(
         return;
     }
     if let Some(rec) = db.apps.get(&app.id) {
-        if !rec.run.is_empty() && accent_button(ui, "Open").clicked() {
-            *launch = Some(app.id.clone());
-        }
         let update = install::update_for(app, rec);
         if let Some(inst) = update {
-            let button = ui
-                .add(
-                    egui::Button::new(RichText::new("Update").color(ACCENT).strong())
-                        .corner_radius(14)
-                        .stroke(Stroke::new(1.0, ACCENT))
-                        .fill(Color32::TRANSPARENT)
-                        .min_size(vec2(72.0, 28.0)),
-                )
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(format!(
-                    "{} → {}",
-                    rec.version.as_deref().unwrap_or("?"),
-                    install::pinned_version(inst)
-                ));
+            // The newer version is the thing to do here; opening the old one stays possible.
+            let button = accent_button(ui, "Update").on_hover_text(format!(
+                "{} → {}",
+                rec.version.as_deref().unwrap_or("?"),
+                install::pinned_version(inst)
+            ));
             if button.clicked() {
                 *action = Some((app.clone(), Op::Update));
+            }
+        }
+        if !rec.run.is_empty() {
+            let open = if update.is_some() {
+                outline_button(ui, "Open")
+            } else {
+                accent_button(ui, "Open")
+            };
+            if open.clicked() {
+                *launch = Some(app.id.clone());
             }
         }
         if full {
