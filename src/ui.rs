@@ -1472,14 +1472,16 @@ fn maturity_filter(ui: &mut egui::Ui, apps: &[&App], hidden: &mut HashSet<String
 
 /// A small rounded label, tinted with `color`.
 fn chip(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
-    egui::Frame::new()
-        .fill(color.gamma_multiply(0.16))
-        .corner_radius(4)
-        .inner_margin(egui::Margin::symmetric(8, 2))
-        .show(ui, |ui| {
-            ui.label(RichText::new(text).size(11.5).color(ink(ui, color)));
-        })
-        .response
+    // Measured before it takes its place: a wrapped row then moves it whole to the next line.
+    let pad = vec2(8.0, 2.0);
+    let text =
+        ui.painter()
+            .layout_no_wrap(text.to_owned(), FontId::proportional(11.5), ink(ui, color));
+    let (rect, resp) = ui.allocate_exact_size(text.size() + pad * 2.0, Sense::hover());
+    ui.painter()
+        .rect_filled(rect, 4, color.gamma_multiply(0.16));
+    ui.painter().galley(rect.min + pad, text, color);
+    resp
 }
 
 fn topic_name<'a>(catalog: &'a Catalog, id: &'a str) -> &'a str {
