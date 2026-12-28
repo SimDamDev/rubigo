@@ -54,6 +54,19 @@ const CARD_MIN_WIDTH: f32 = 290.0;
 const CARD_HEIGHT: f32 = 156.0;
 const GAP: f32 = 14.0;
 
+/// `color` as text: darker on the light theme, where the plain colour is too pale to read.
+fn ink(ui: &egui::Ui, color: Color32) -> Color32 {
+    if ui.visuals().dark_mode {
+        color
+    } else {
+        Color32::from_rgb(
+            (f32::from(color.r()) * 0.62) as u8,
+            (f32::from(color.g()) * 0.62) as u8,
+            (f32::from(color.b()) * 0.62) as u8,
+        )
+    }
+}
+
 /// True where the window follows the habits of macOS: rounder corners, darker ground, the open
 /// page filled and not underlined. A debug build shows it anywhere with RUBIGO_LOOK=macos.
 fn mac() -> bool {
@@ -692,7 +705,7 @@ impl eframe::App for LauncherApp {
                         );
                     });
                     if let Loaded::Ready { warning: Some(w), .. } = &*loaded {
-                        ui.colored_label(AMBER, "Offline: showing the cached catalog")
+                        ui.colored_label(ink(ui, AMBER), "Offline: showing the cached catalog")
                             .on_hover_text(w);
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1428,7 +1441,7 @@ fn maturity_filter(ui: &mut egui::Ui, apps: &[&App], hidden: &mut HashSet<String
             let on = !hidden.contains(level);
             let weak = ui.visuals().weak_text_color();
             let (text, fill, line) = if on {
-                (color, color.gamma_multiply(0.16), color)
+                (ink(ui, color), color.gamma_multiply(0.16), color)
             } else {
                 (weak, Color32::TRANSPARENT, weak.gamma_multiply(0.5))
             };
@@ -1464,7 +1477,7 @@ fn chip(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
         .corner_radius(4)
         .inner_margin(egui::Margin::symmetric(8, 2))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).size(11.5).color(color));
+            ui.label(RichText::new(text).size(11.5).color(ink(ui, color)));
         })
         .response
 }
@@ -1628,7 +1641,7 @@ fn details(
                 ui.weak(&app.developer);
             }
             if db.apps.contains_key(&app.id) {
-                ui.colored_label(GREEN, icon_text("\u{E73E}", "✔", "Installed"));
+                ui.colored_label(ink(ui, GREEN), icon_text("\u{E73E}", "✔", "Installed"));
             }
         });
     });
@@ -1637,7 +1650,7 @@ fn details(
     if !install::candidates(app).is_empty() {
         ui.add_space(6.0);
         ui.colored_label(
-            GREEN,
+            ink(ui, GREEN),
             icon_text(
                 "\u{E73E}",
                 "✔",
@@ -1986,7 +1999,7 @@ fn action_buttons(
                 *action = Some((app.clone(), Op::Remove));
             }
         } else if rec.run.is_empty() && update.is_none() {
-            ui.colored_label(GREEN, icon_text("\u{E73E}", "✔", "Installed"));
+            ui.colored_label(ink(ui, GREEN), icon_text("\u{E73E}", "✔", "Installed"));
         }
     } else if match full {
         true => accent_button(ui, "Install"),
