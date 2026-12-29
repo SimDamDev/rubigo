@@ -94,6 +94,9 @@ pub struct App {
     /// none was found, not that the app is safe.
     #[serde(default)]
     pub flaws: Vec<Flaw>,
+    /// Flaws were published, and nobody checked all of them against the version on offer.
+    #[serde(default)]
+    pub flaws_unchecked: bool,
     /// What is known not to work well on some systems. Not about security, and never a reason to
     /// refuse an install.
     #[serde(default)]

@@ -1993,14 +1993,25 @@ fn verdict(ui: &mut egui::Ui, app: &App, db: &Db) {
         ui.label(format!("The exact file was checked on {}", c.date))
             .on_hover_text("Its SHA-256 is in the signed catalog");
     }
-    // The catalog asks GitHub for the flaws of these projects: silence about the others.
-    if app.flaws.is_empty()
-        && app.certified.is_some()
-        && app.source_code.starts_with("https://github.com/")
-    {
-        ui.label("No published security flaw found")
-            .on_hover_text("It does not prove that the app is safe");
+    if let Some((text, hover)) = flaws_line(app) {
+        ui.label(text).on_hover_text(hover);
     }
+}
+
+/// What the catalog knows of the published flaws, in one line and its hover text.
+fn flaws_line(app: &App) -> Option<(&'static str, &'static str)> {
+    if app.flaws_unchecked {
+        return Some((
+            "Published security flaws: not all checked for this version",
+            "The description of the app says more",
+        ));
+    }
+    // The catalog asks GitHub for the flaws of these projects: silence about the others.
+    let asked = app.certified.is_some() && app.source_code.starts_with("https://github.com/");
+    (asked && app.flaws.is_empty()).then_some((
+        "No published security flaw found",
+        "It does not prove that the app is safe",
+    ))
 }
 
 /// The three first changes of the last version.
@@ -2408,6 +2419,24 @@ fn link_allowed(url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_flaw_found_is_not_said_when_some_were_not_checked() {
+        let line = |more: &str| {
+            let app: App = serde_json::from_str(&format!(
+                r#"{{"id":"a","name":"A","summary":"","license":"MIT","homepage":"","topics":[],
+                "source_code":"https://github.com/a/a","installers":[],
+                "certified":{{"level":"pinned","date":"2026-12-29"}}{more}}}"#
+            ))
+            .unwrap();
+            flaws_line(&app).map(|(text, _)| text)
+        };
+        assert_eq!(line(""), Some("No published security flaw found"));
+        assert_eq!(
+            line(r#","flaws_unchecked":true"#),
+            Some("Published security flaws: not all checked for this version")
+        );
+    }
 
     #[test]
     fn flaws_title_counts_the_serious_ones_first() {
