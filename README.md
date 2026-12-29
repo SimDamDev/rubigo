@@ -142,10 +142,10 @@ you uninstall Rubigo, so that the task goes too.
 
 ### Known problems
 
-Some apps do not work well on some versions of Windows, because of a bug that is not fixed yet. The
-catalog can say so. The page of the app then shows **Known problem** above its description, only on a
-computer with one of these versions, with a link to follow the bug. There are two levels: part of the
-app may not work, or the whole app may not work. You can install the app anyway. This is not about
+Some apps do not work well on some computers, because of a bug that is not fixed yet. The catalog can
+say so, for a whole system or for some versions of Windows only. The page of the app then shows
+**Known problem** above its description, on these systems only, with a link to follow the bug. There
+are two levels: part of the app may not work, or the whole app may not work. You can install the app anyway. This is not about
 security: the published flaws have their own box.
 
 ## Usage
