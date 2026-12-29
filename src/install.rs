@@ -805,6 +805,11 @@ fn install_download(
             rec.dir = Some(app_path);
             return Ok(());
         }
+        if cfg!(windows) && res.file_name.to_lowercase().ends_with(".msi") {
+            install_msi(&file, report)?;
+            let _ = std::fs::remove_file(&file);
+            return Ok(());
+        }
         report(Event::Log(
             "Opening the installer; follow its steps to finish".into(),
         ));
@@ -873,7 +878,7 @@ fn swap_in(staging: &Path, final_dir: &Path, shipped: &[String], report: Report)
     // Windows refuses this while the app runs: nothing has changed yet.
     if let Err(e) = std::fs::rename(final_dir, &old) {
         let _ = std::fs::remove_dir_all(staging);
-        return Err(anyhow!(e).context("the app is in use: close it, then try again"));
+        return Err(anyhow!(e).context(crate::close::InUse));
     }
     if let Err(e) = std::fs::rename(staging, final_dir) {
         std::fs::rename(&old, final_dir).context("putting the previous version back")?;
@@ -937,6 +942,33 @@ fn list_files(root: &Path) -> Result<Vec<String>> {
     walk(root, "", &mut out)?;
     out.sort();
     Ok(out)
+}
+
+/// Installs a Windows package without its wizard: Windows shows a progress bar, and asks for
+/// permission when the package needs it. Returns once the package is installed.
+fn install_msi(msi: &Path, report: Report) -> Result<()> {
+    report(Event::Log(
+        "Installing; Windows may ask for your permission".into(),
+    ));
+    report(Event::Progress(None));
+    let status = Command::new("msiexec")
+        .arg("/i")
+        .arg(msi)
+        .args(["/passive", "/norestart"])
+        .status()
+        .context("starting msiexec")?;
+    msi_result(status.code())
+}
+
+/// 1641 and 3010 mean installed, with a restart of Windows still to do.
+fn msi_result(code: Option<i32>) -> Result<()> {
+    match code {
+        Some(0 | 1641 | 3010) => Ok(()),
+        Some(1602) => bail!("the installation was cancelled; nothing was changed"),
+        Some(1618) => bail!("Windows is busy with another installation; try again after it"),
+        Some(code) => bail!("Windows could not install the package (msiexec error {code})"),
+        None => bail!("the installation was interrupted"),
+    }
 }
 
 /// macOS: mount a DMG, copy the .app it contains to ~/Applications (no admin rights needed) and
@@ -1111,6 +1143,26 @@ mod tests {
     }
 
     const SHA: &str = "84d89877f0d4041efb6bf91a16f0248f2fd573e6af05c19f96bedb9f882f7882";
+
+    #[test]
+    fn msi_counts_as_installed_only_when_windows_says_so() {
+        for ok in [0, 1641, 3010] {
+            assert!(msi_result(Some(ok)).is_ok(), "{ok}");
+        }
+        for ko in [Some(1602), Some(1603), Some(1618), Some(1620), None] {
+            assert!(msi_result(ko).is_err(), "{ko:?}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_broken_msi_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let msi = dir.path().join("a b.msi");
+        std::fs::write(&msi, b"not a package").unwrap();
+        let e = install_msi(&msi, &|_| {}).unwrap_err().to_string();
+        assert!(e.contains("1620"), "{e}");
+    }
 
     #[test]
     fn gone_waits_for_a_slow_uninstaller() {

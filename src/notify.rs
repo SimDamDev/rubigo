@@ -42,6 +42,17 @@ impl Advice {
             .map_or(&self.version, |i| &self.version[i..])
     }
 
+    /// The advice alone, as a sentence.
+    pub fn what_to_do(&self) -> &'static str {
+        match self.kind {
+            Kind::Fix => "Update now, it fixes a security flaw",
+            Kind::Update => "You can update",
+            Kind::Wait => "Wait, the new version is too recent to be checked",
+            Kind::Blocked => "Do not update, the new version did not pass the checks",
+            Kind::Winget => "Newer version, checked by winget, not by Rubigo",
+        }
+    }
+
     /// One line for a list of apps.
     pub fn line(&self) -> String {
         let what = match self.kind {
@@ -52,6 +63,18 @@ impl Advice {
             Kind::Winget => "newer version, checked by winget, not by Rubigo",
         };
         format!("{} {}: {what}", self.name, self.number())
+    }
+}
+
+/// A version as people read it: "desktop-v2.1" is 2.1, and the build number that some setup programs
+/// add at the end ("4.0.2.263060742") goes.
+pub fn short(version: &str) -> &str {
+    let v = version
+        .find(|c: char| c.is_ascii_digit())
+        .map_or(version, |i| &version[i..]);
+    match v.rsplit_once('.') {
+        Some((rest, build)) if rest.contains('.') && build.len() > 6 => rest,
+        _ => v,
     }
 }
 
@@ -439,5 +462,19 @@ mod tests {
         assert_eq!(bad, "&lt;a href=&quot;x&quot;&gt;&amp;&apos;");
         let task = windows_only::task_xml(std::path::Path::new(r"C:\a & b\rubigo.exe"));
         assert!(task.contains(r"<Command>C:\a &amp; b\rubigo.exe</Command>"));
+    }
+
+    #[test]
+    fn short_drops_the_prefix_and_the_build_number() {
+        for (long, want) in [
+            ("4.0.2.263060742", "4.0.2"),
+            ("desktop-v2.1", "2.1"),
+            ("26.06", "26.06"),
+            ("2026.11.2", "2026.11.2"),
+            ("1.20261229", "1.20261229"),
+            ("nightly", "nightly"),
+        ] {
+            assert_eq!(short(long), want);
+        }
     }
 }

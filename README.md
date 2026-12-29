@@ -33,7 +33,7 @@ with the Rubigo key.
 
 Only apps that can actually be installed on your machine are listed; if some need a package
 manager you don't have (Flatpak, winget, Homebrew), the bottom of the page says how many more you'd get.
-Ctrl+F (or `/`) searches, Esc clears the search and closes the details pane.
+Ctrl+F (or `/`) searches, Esc clears the search and closes the page of the app.
 
 ## Downloads
 
@@ -86,7 +86,7 @@ it fails:
 | `flatpak` | `flatpak install --user` from Flathub (Flathub remote is added per-user if missing) |
 | `winget` | `winget install --id … --exact --silent` |
 | `homebrew` | `brew install [--cask]` |
-| `download` | fetched by the launcher itself, over https only: the exact file and SHA-256 pinned in the signed catalog, or else the latest GitHub release (checked only against GitHub's own digest); then AppImage/binary made executable, `.zip`/`.tar.gz` extracted, or native installer opened |
+| `download` | fetched by the launcher itself, over https only: the exact file and SHA-256 pinned in the signed catalog, or else the latest GitHub release (checked only against GitHub's own digest); then AppImage/binary made executable, `.zip`/`.tar.gz` extracted, a Windows `.msi` installed without its wizard, or another native installer opened |
 
 Apps whose downloads are all pinned carry `certified: pinned` in the catalog and show
 "pinned release, checked <date>" in their details. In **strict mode** (`--strict` or
@@ -105,7 +105,8 @@ is recorded in `installed.json` in the same directory.
 When the catalog pins a newer version than the installed one, the app shows an **Update** button,
 and the Updates tab counts them. Nothing is updated without your click. The update keeps the
 format you installed, and the files the app added to its own directory. If the app is running, the
-update stops and the installed version stays in place. Rubigo never replaces a version with an
+update stops and the installed version stays in place; **Close it and update** closes the app,
+updates it and opens it again. A window that asks about unsaved work is never forced to close. Rubigo never replaces a version with an
 older one.
 
 On Windows, **Installed** also lists the apps of the catalog that were already on your computer:

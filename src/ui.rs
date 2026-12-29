@@ -13,6 +13,7 @@ use crate::catalog::{
     App, Catalog, Flaw, InstallerKind, LauncherFile, LauncherRelease, Maturity, Platform,
     SignatureStatus,
 };
+use crate::close;
 use crate::found;
 use crate::install::{self, Db, Event};
 use crate::notify::{self, Kind};
@@ -89,6 +90,8 @@ fn round_card() -> u8 {
 enum Op {
     Install,
     Update,
+    /// The app runs: close it, update it, open it again.
+    CloseAndUpdate,
     Remove,
 }
 
@@ -98,6 +101,8 @@ struct Job {
     progress: Option<f32>,
     log: Vec<String>,
     error: Option<String>,
+    /// The update failed because the app runs.
+    in_use: bool,
 }
 
 struct Toast {
@@ -156,6 +161,8 @@ pub struct LauncherApp {
     view: View,
     query: String,
     selected: Option<String>,
+    /// The page of the selected app was opened just now: bring it into view.
+    opened: bool,
     /// What "Update all" still has to do. One at a time: Windows refuses two setups at once.
     queue: VecDeque<String>,
     /// The maturities the user chose to hide.
@@ -192,6 +199,7 @@ impl LauncherApp {
             },
             query: String::new(),
             selected: None,
+            opened: false,
             queue: VecDeque::new(),
             hidden: HashSet::new(),
             self_job: Arc::default(),
@@ -326,6 +334,7 @@ impl LauncherApp {
                 progress: None,
                 log: Vec::new(),
                 error: None,
+                in_use: false,
             },
         );
         std::thread::spawn(move || {
@@ -342,9 +351,22 @@ impl LauncherApp {
                 Op::Install => try_install(&app, &report).map(|rec| {
                     db.lock().unwrap().apps.insert(app.id.clone(), rec);
                 }),
-                Op::Update => {
+                Op::Update | Op::CloseAndUpdate => {
                     let rec = all.lock().unwrap().apps.get(&app.id).cloned();
-                    try_update(&app, rec, &report).map(|rec| {
+                    let closed = match rec.as_ref().and_then(|r| r.dir.as_deref()) {
+                        Some(dir) if op == Op::CloseAndUpdate => close::close_app(dir),
+                        _ => Ok(()),
+                    };
+                    let reopen = op == Op::CloseAndUpdate && closed.is_ok();
+                    let done = closed.and_then(|()| try_update(&app, rec.clone(), &report));
+                    // It was open before: open it again, in its new version or in the old one.
+                    if reopen
+                        && let Some(rec) = done.as_ref().ok().or(rec.as_ref())
+                        && let Err(e) = install::launch(rec)
+                    {
+                        report(Event::Log(format!("Could not open it again: {e:#}")));
+                    }
+                    done.map(|rec| {
                         db.lock().unwrap().apps.insert(app.id.clone(), rec);
                     })
                 }
@@ -362,10 +384,14 @@ impl LauncherApp {
             rescan(&loaded, &db, &all);
             let (text, ok) = match (&result, op) {
                 (Ok(()), Op::Install) => (format!("{} is installed", app.name), true),
-                (Ok(()), Op::Update) => (format!("{} is up to date", app.name), true),
+                (Ok(()), Op::Update | Op::CloseAndUpdate) => {
+                    (format!("{} is up to date", app.name), true)
+                }
                 (Ok(()), Op::Remove) => (format!("{} was removed", app.name), true),
                 (Err(_), Op::Install) => (format!("Could not install {}", app.name), false),
-                (Err(_), Op::Update) => (format!("Could not update {}", app.name), false),
+                (Err(_), Op::Update | Op::CloseAndUpdate) => {
+                    (format!("Could not update {}", app.name), false)
+                }
                 (Err(_), Op::Remove) => (format!("Could not remove {}", app.name), false),
             };
             toasts.lock().unwrap().push(Toast::new(text, ok));
@@ -374,7 +400,12 @@ impl LauncherApp {
                 job.progress = None;
                 if let Err(e) = result {
                     job.log.push(format!("Error: {e:#}"));
-                    job.error = Some(format!("{e:#}"));
+                    job.in_use = e.downcast_ref::<close::InUse>().is_some();
+                    job.error = Some(if job.in_use {
+                        format!("{} is open", app.name)
+                    } else {
+                        format!("{e:#}")
+                    });
                 }
             }
             ctx.request_repaint();
@@ -390,6 +421,7 @@ impl LauncherApp {
             progress: None,
             log: Vec::new(),
             error: None,
+            in_use: false,
         });
         std::thread::spawn(move || {
             let report = |ev: Event| {
@@ -687,7 +719,7 @@ impl eframe::App for LauncherApp {
         let mut want_reload = false;
         let mut want_check = false;
 
-        // Keyboard: Ctrl+F or / focuses search, Esc clears search, then closes the details pane.
+        // Keyboard: Ctrl+F or / focuses search, Esc clears search, then closes the page of the app.
         let search_id = egui::Id::unique("search");
         let search_focused = ctx.memory(|m| m.has_focus(search_id));
         ctx.input_mut(|i| {
@@ -922,40 +954,11 @@ impl eframe::App for LauncherApp {
             self.selected = None;
         }
 
-        let selected = self
-            .selected
-            .as_ref()
-            .and_then(|id| shown.iter().copied().find(|a| &a.id == id));
         let mut action: Option<(App, Op)> = None;
         let mut launch: Option<String> = None;
-        let mut close_details = false;
+        let (mut sheet_action, mut sheet_launch) = (None, None);
         #[cfg(windows)]
         let mut switch_notices = None;
-
-        if let Some(app) = selected {
-            egui::Panel::right("details")
-                .resizable(true)
-                .default_size(380.0)
-                .min_size(300.0)
-                .show_separator_line(false)
-                .frame(
-                    egui::Frame::new()
-                        .fill(side_fill(ui.visuals()))
-                        .inner_margin(egui::Margin::same(18)),
-                )
-                .show(ui, |ui| {
-                    // Outside the scroll area: always in sight, and clear of the scroll bar.
-                    ui.with_layout(Layout::top_down(Align::Max), |ui| {
-                        close_details = ui
-                            .button("✕  Close")
-                            .on_hover_text("Back to the list (Esc)")
-                            .clicked();
-                    });
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        details(ui, app, catalog, &db, &self.jobs, &mut action, &mut launch);
-                    });
-                });
-        }
 
         egui::CentralPanel::default()
             .frame(
@@ -1059,24 +1062,7 @@ impl eframe::App for LauncherApp {
                             ui.colored_label(ink(ui, AMBER), a.line());
                         }
                     }
-                    let winget: Vec<&str> = advices
-                        .iter()
-                        .filter(|(_, a)| a.kind == Kind::Winget)
-                        .map(|(_, a)| a.name.as_str())
-                        .collect();
-                    if !winget.is_empty() {
-                        ui.add_space(4.0);
-                        ui.label(format!(
-                            "Checked by winget, not by Rubigo: {}",
-                            winget.join(", ")
-                        ));
-                    }
-                    if self.queue.is_empty() && !apps.is_empty() {
-                        ui.add_space(6.0);
-                        if accent_button(ui, "Update all").clicked() {
-                            self.queue = apps.iter().map(|a| a.id.clone()).collect();
-                        }
-                    } else if !self.queue.is_empty() {
+                    if !self.queue.is_empty() {
                         ui.add_space(6.0);
                         if ui
                             .button("Stop after this one")
@@ -1150,26 +1136,108 @@ impl eframe::App for LauncherApp {
                         let cols = (((width + GAP) / (CARD_MIN_WIDTH + GAP)) as usize).max(1);
                         let card_w = (width - GAP * (cols - 1) as f32) / cols as f32;
                         ui.spacing_mut().item_spacing = vec2(GAP, GAP);
-                        for row in apps.chunks(cols) {
-                            ui.horizontal(|ui| {
-                                for app in row {
-                                    let is_sel = self.selected.as_deref() == Some(app.id.as_str());
-                                    if card(
-                                        ui,
-                                        app,
-                                        catalog,
-                                        vec2(card_w, CARD_HEIGHT),
-                                        is_sel,
-                                        &db,
-                                        &self.jobs,
-                                        &mut action,
-                                        &mut launch,
-                                    ) {
-                                        // A second click on the open app closes its page.
-                                        self.selected = (!is_sel).then(|| app.id.clone());
+                        // On the page of the updates, what Rubigo checked comes first, and what it
+                        // did not check stays apart.
+                        let updates = !searching && self.view == View::Updates;
+                        let mut groups = vec![("", std::mem::take(&mut apps))];
+                        if updates {
+                            let advices = notify::advices(shown.iter().copied(), &db);
+                            let kind = |app: &&App| {
+                                let found = advices.iter().find(|(id, _)| *id == app.id);
+                                found.map(|(_, a)| a.kind)
+                            };
+                            let (winget, mut own): (Vec<&App>, Vec<&App>) = (groups.remove(0).1)
+                                .into_iter()
+                                .partition(|a| kind(a) == Some(Kind::Winget));
+                            // A fixed flaw goes before everything else. The sort keeps the names.
+                            own.sort_by_key(kind);
+                            groups.push(("Checked by Rubigo", own));
+                            groups.push(("Checked by winget, not by Rubigo", winget));
+                            groups.retain(|(_, apps)| !apps.is_empty());
+                        }
+                        for (n, (title, mut apps)) in groups.into_iter().enumerate() {
+                            if updates {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(title).font(semibold(17.0)).strong());
+                                    if self.queue.is_empty() {
+                                        let text = match apps.len() {
+                                            1 => "Update it".to_owned(),
+                                            n => format!("Update these {n}"),
+                                        };
+                                        // One coloured button on the page: the first group.
+                                        let all = match n {
+                                            0 => accent_button(ui, &text),
+                                            _ => outline_button(ui, &text),
+                                        };
+                                        if all.clicked() {
+                                            self.queue =
+                                                apps.iter().map(|a| a.id.clone()).collect();
+                                        }
                                     }
+                                });
+                            }
+                            // The open app takes the whole width, in place of its row; the other apps
+                            // of that row move below it.
+                            let open = self
+                                .selected
+                                .as_ref()
+                                .and_then(|id| apps.iter().position(|a| &a.id == id));
+                            let above = open.map_or(apps.len(), |i| i / cols * cols);
+                            let app = open.map(|i| apps.remove(i));
+                            let (above, below) = apps.split_at(above);
+                            let mut clicked = None;
+                            let mut tiles = |ui: &mut egui::Ui, apps: &[&App]| {
+                                for row in apps.chunks(cols) {
+                                    ui.horizontal(|ui| {
+                                        for app in row {
+                                            let size = vec2(card_w, CARD_HEIGHT);
+                                            if card(
+                                                ui,
+                                                app,
+                                                catalog,
+                                                size,
+                                                updates,
+                                                &db,
+                                                &self.jobs,
+                                                &mut action,
+                                                &mut launch,
+                                            ) {
+                                                clicked = Some(app.id.clone());
+                                            }
+                                        }
+                                    });
                                 }
+                            };
+                            tiles(ui, above);
+                            let page = app.map(|app| {
+                                sheet(
+                                    ui,
+                                    app,
+                                    catalog,
+                                    &db,
+                                    &self.jobs,
+                                    &mut sheet_action,
+                                    &mut sheet_launch,
+                                )
                             });
+                            tiles(ui, below);
+                            if let Some((rect, close)) = page {
+                                if std::mem::take(&mut self.opened) {
+                                    // The top matters most when the page is taller than the window.
+                                    let height = rect.height().min(ui.clip_rect().height());
+                                    let seen =
+                                        Rect::from_min_size(rect.min, vec2(rect.width(), height));
+                                    ui.scroll_to_rect(seen, None);
+                                }
+                                if close {
+                                    self.selected = None;
+                                }
+                            }
+                            if clicked.is_some() {
+                                self.selected = clicked;
+                                self.opened = true;
+                                ui.data_mut(|d| d.remove::<String>(asked_to_remove()));
+                            }
                         }
                         let mut tools: Vec<_> = unlock.iter().collect();
                         tools.sort();
@@ -1210,6 +1278,8 @@ impl eframe::App for LauncherApp {
             }
         }
 
+        let action = action.or(sheet_action);
+        let launch = launch.or(sheet_launch);
         self.queue
             .retain(|id| shown.iter().any(|a| &a.id == id && has_update(a, &db)));
         let next_update = self
@@ -1231,9 +1301,6 @@ impl eframe::App for LauncherApp {
         if let Some(on) = switch_notices {
             self.set_notices(&ctx, on);
         }
-        if close_details {
-            self.selected = None;
-        }
         // "Update all": the next one starts when nothing else runs.
         if action.is_none()
             && !self.jobs.lock().unwrap().values().any(|j| j.running)
@@ -1243,7 +1310,6 @@ impl eframe::App for LauncherApp {
             self.start(&ctx, &app, Op::Update);
         }
         if let Some((app, op)) = action {
-            self.selected = Some(app.id.clone());
             self.start(&ctx, &app, op);
         }
         if want_reload {
@@ -1285,17 +1351,6 @@ fn tool_name(tool: &str) -> &str {
         "brew" => "Homebrew",
         t => t,
     }
-}
-
-fn section_label(ui: &mut egui::Ui, text: &str) {
-    ui.add_space(4.0);
-    ui.label(
-        RichText::new(text)
-            .size(10.5)
-            .strong()
-            .color(ui.visuals().weak_text_color()),
-    );
-    ui.add_space(2.0);
 }
 
 /// A page in the bar at the top: its name, how many things wait there, a line under the open one.
@@ -1620,14 +1675,14 @@ fn card_version<'a>(app: &'a App, db: &'a Db) -> Option<&'a str> {
     Some(&version[start..])
 }
 
-/// One app tile in the grid. Returns true when the tile itself (not a button) was clicked.
+/// One app tile in the grid. With `updates`, it says what changes and what to do. Returns true when the tile itself (not a button) was clicked.
 #[allow(clippy::too_many_arguments)]
 fn card(
     ui: &mut egui::Ui,
     app: &App,
     catalog: &Catalog,
     size: Vec2,
-    is_sel: bool,
+    updates: bool,
     db: &Db,
     jobs: &Mutex<HashMap<String, Job>>,
     action: &mut Option<(App, Op)>,
@@ -1637,15 +1692,17 @@ fn card(
     // top and keep their own clicks.
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let v = ui.visuals().clone();
+    let advice = match db.apps.get(&app.id) {
+        Some(rec) if updates => notify::advise(app, rec),
+        _ => None,
+    };
     let hovered = ui.rect_contains_pointer(rect);
-    let stroke = if is_sel {
-        Stroke::new(2.0, accent(&v))
-    } else if hovered {
+    let stroke = if hovered {
         Stroke::new(1.0, accent(&v).gamma_multiply(0.7))
     } else {
         Stroke::new(1.0, card_stroke(&v))
     };
-    let fill = if hovered && !is_sel {
+    let fill = if hovered {
         v.faint_bg_color.lerp_to_gamma(accent(&v), 0.04)
     } else {
         v.faint_bg_color
@@ -1669,7 +1726,9 @@ fn card(
                 ui.horizontal(|ui| {
                     // The version first, on the right: a long name is cut, never the version.
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if let Some(version) = card_version(app, db) {
+                        if let Some(version) = card_version(app, db)
+                            && advice.is_none()
+                        {
                             ui.weak(RichText::new(version).small());
                         }
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -1682,6 +1741,13 @@ fn card(
                         });
                     });
                 });
+                if let Some(a) = &advice {
+                    let old = card_version(app, db).unwrap_or("?");
+                    let text = format!("{} → {}", notify::short(old), notify::short(&a.version));
+                    ui.add(egui::Label::new(RichText::new(text).size(14.0)).truncate())
+                        .on_hover_text(format!("{old} → {}", a.version));
+                    return;
+                }
                 let by = if app.developer.is_empty() {
                     app.license.clone()
                 } else {
@@ -1701,7 +1767,19 @@ fn card(
         .layout(Layout::left_to_right(Align::Center));
     {
         let ui = &mut ui.new_child(foot);
-        if app.flaws.iter().any(Flaw::serious) {
+        let failed = (jobs.lock().unwrap().get(&app.id))
+            .is_some_and(|job| !job.running && job.error.is_some());
+        if failed {
+            chip(ui, "Failed, see why", RED);
+        } else if let Some(a) = &advice {
+            match a.kind {
+                Kind::Fix => ui.colored_label(ink(ui, RED), "Fixes a security flaw"),
+                Kind::Update => {
+                    ui.colored_label(ink(ui, GREEN), icon_text("\u{E73E}", "✔", a.what_to_do()))
+                }
+                _ => ui.weak("Not checked by Rubigo"),
+            };
+        } else if app.flaws.iter().any(Flaw::serious) {
             chip(ui, "⚠ Security flaw", RED);
         } else if maturity_chip(ui, app.maturity.as_ref(), false) {
             // Said it all: no room for more next to Open and Update.
@@ -1712,7 +1790,13 @@ fn card(
             chip(ui, topic_name(catalog, t), v.weak_text_color());
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            action_buttons(ui, app, db, jobs, action, launch, false);
+            let busy = jobs.lock().unwrap().get(&app.id).is_some_and(|j| j.running);
+            if advice.is_none() || busy {
+                action_buttons(ui, app, db, jobs, action, launch, false);
+            } else if plain_button(ui, "Update").clicked() {
+                // The coloured button of this page is the one above the group.
+                *action = Some((app.clone(), Op::Update));
+            }
         });
     }
 
@@ -1720,8 +1804,14 @@ fn card(
         .clicked()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn details(
+/// Where the window keeps the app whose removal waits for a yes.
+fn asked_to_remove() -> egui::Id {
+    egui::Id::unique("asked to remove")
+}
+
+/// The page of an app, as wide as the list and inside it. Returns its place, and true when the user
+/// closes it.
+fn sheet(
     ui: &mut egui::Ui,
     app: &App,
     catalog: &Catalog,
@@ -1729,35 +1819,207 @@ fn details(
     jobs: &Mutex<HashMap<String, Job>>,
     action: &mut Option<(App, Op)>,
     launch: &mut Option<String>,
-) {
-    ui.horizontal(|ui| {
-        icon(ui, app, 84.0);
-        ui.add_space(6.0);
-        ui.vertical(|ui| {
-            ui.add_space(8.0);
-            ui.label(RichText::new(&app.name).font(semibold(24.0)).strong());
-            if !app.developer.is_empty() {
-                ui.weak(&app.developer);
+) -> (Rect, bool) {
+    let v = ui.visuals().clone();
+    let mut close = false;
+    let frame = egui::Frame::new()
+        .fill(v.faint_bg_color.lerp_to_gamma(accent(&v), 0.06))
+        .stroke(Stroke::new(2.0, accent(&v)))
+        .corner_radius(round_card())
+        .inner_margin(egui::Margin::same(16));
+    let place = frame.show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+        ui.horizontal(|ui| {
+            icon(ui, app, 64.0);
+            ui.add_space(4.0);
+            // The buttons first, on the right: a long name is cut, never a button.
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                close = ui
+                    .button("✕")
+                    .on_hover_text("Close this page (Esc)")
+                    .clicked();
+                action_buttons(ui, app, db, jobs, action, launch, true);
+                ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                    ui.add_space(6.0);
+                    let name = RichText::new(&app.name).font(semibold(22.0)).strong();
+                    ui.add(egui::Label::new(name).truncate());
+                    ui.label(&app.summary);
+                });
+            });
+        });
+        job_error(ui, app, jobs, action);
+        if !app.flaws.is_empty() {
+            ui.add_space(4.0);
+            known_flaws(ui, app);
+        }
+        ui.add_space(4.0);
+        ui.separator();
+        ui.add_space(4.0);
+
+        let installed = db.apps.contains_key(&app.id);
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.x = 24.0;
+            ui.columns(2, |cols| {
+                // Columns stretch their text to the full width: a plain layout does not.
+                let plain = Layout::top_down(Align::Min);
+                cols[0].with_layout(plain, |ui| verdict(ui, app, db));
+                // Who has the app wants to know what changes; who does not, what it is.
+                cols[1].with_layout(plain, |ui| match installed && !app.releases.is_empty() {
+                    true => news(ui, app),
+                    false => about(ui, app),
+                });
+            });
+        });
+        ui.add_space(4.0);
+        if !app.releases.is_empty() {
+            egui::CollapsingHeader::new("All the changes")
+                .id_salt(("changes", &app.id))
+                .show(ui, |ui| whats_new(ui, app, db));
+        }
+        egui::CollapsingHeader::new("Details")
+            .id_salt(("details", &app.id))
+            .show(ui, |ui| {
+                if installed && !app.releases.is_empty() {
+                    about(ui, app);
+                    ui.add_space(4.0);
+                }
+                information(ui, app, db);
+            });
+        job_log(ui, app, jobs);
+
+        ui.add_space(4.0);
+        let busy = jobs.lock().unwrap().get(&app.id).is_some_and(|j| j.running);
+        let mut ask = false;
+        ui.horizontal(|ui| {
+            maturity_chip(ui, app.maturity.as_ref(), true);
+            for t in &app.topics {
+                chip(ui, topic_name(catalog, t), accent(&v));
             }
-            if db.apps.contains_key(&app.id) {
-                ui.colored_label(ink(ui, GREEN), icon_text("\u{E73E}", "✔", "Installed"));
+            catalog_link(ui, "Website", &app.homepage);
+            catalog_link(ui, "Source code", &app.source_code);
+            if installed && !busy {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let text = RichText::new("Remove…").color(ink(ui, RED));
+                    ask = ui
+                        .add(egui::Button::new(text).frame(false))
+                        .on_hover_text("Rubigo asks first")
+                        .clicked();
+                });
+            }
+        });
+        if ask {
+            ui.data_mut(|d| d.insert_temp(asked_to_remove(), app.id.clone()));
+        }
+        let asked = ui.data(|d| d.get_temp::<String>(asked_to_remove()));
+        if installed && !busy && asked.as_ref() == Some(&app.id) {
+            confirm_remove(ui, app, action);
+        }
+    });
+    (place.response.rect, close)
+}
+
+/// One wrong click must not take an app away.
+fn confirm_remove(ui: &mut egui::Ui, app: &App, action: &mut Option<(App, Op)>) {
+    let red = ink(ui, RED);
+    // One line high: alone, this layout would take the rest of the window.
+    ui.horizontal(|ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let keep = plain_button(ui, "Keep it").clicked();
+            let text = RichText::new(format!("Remove {}", app.name)).color(red);
+            let button = egui::Button::new(text)
+                .corner_radius(round())
+                .stroke(Stroke::new(1.0, red))
+                .fill(Color32::TRANSPARENT)
+                .min_size(vec2(72.0, 28.0));
+            let remove = ui.add(button).clicked();
+            ui.label("Remove it from this computer?");
+            if remove {
+                *action = Some((app.clone(), Op::Remove));
+            }
+            if keep || remove {
+                ui.data_mut(|d| d.remove::<String>(asked_to_remove()));
             }
         });
     });
-    ui.add_space(12.0);
-    ui.horizontal(|ui| action_buttons(ui, app, db, jobs, action, launch, true));
-    if !install::candidates(app).is_empty() {
-        ui.add_space(6.0);
-        ui.colored_label(
-            ink(ui, GREEN),
-            icon_text(
-                "\u{E73E}",
-                "✔",
-                &format!("Works on this {}", this_computer()),
-            ),
-        )
-        .on_hover_text(format!("Available for {}", platform_names(app)));
+}
+
+/// What to do with this app, and why: only what the catalog really knows.
+fn verdict(ui: &mut egui::Ui, app: &App, db: &Db) {
+    let rec = db.apps.get(&app.id);
+    let advice = rec.and_then(|r| notify::advise(app, r));
+    let runs = !install::candidates(app).is_empty();
+    let (text, color) = match (&advice, rec) {
+        (Some(a), _) => (
+            a.what_to_do().to_owned(),
+            match a.kind {
+                Kind::Fix => RED,
+                Kind::Update => GREEN,
+                Kind::Wait | Kind::Blocked | Kind::Winget => AMBER,
+            },
+        ),
+        (None, Some(_)) => ("Installed".to_owned(), GREEN),
+        (None, None) if runs => (format!("Works on this {}", this_computer()), GREEN),
+        (None, None) => (format!("Made for {}", platform_names(app)), AMBER),
+    };
+    let text = match color == GREEN {
+        true => icon_text("\u{E73E}", "✔", &text),
+        false => text,
+    };
+    ui.label(RichText::new(text).size(16.0).color(ink(ui, color)));
+
+    // winget checked its version, and Wait and Blocked are about one that is not on offer.
+    if matches!(&advice, Some(a) if !matches!(a.kind, Kind::Fix | Kind::Update)) {
+        return;
     }
+    if let Some(c) = &app.certified {
+        ui.label(format!("The exact file was checked on {}", c.date))
+            .on_hover_text("Its SHA-256 is in the signed catalog");
+    }
+    // The catalog asks GitHub for the flaws of these projects: silence about the others.
+    if app.flaws.is_empty()
+        && app.certified.is_some()
+        && app.source_code.starts_with("https://github.com/")
+    {
+        ui.label("No published security flaw found")
+            .on_hover_text("It does not prove that the app is safe");
+    }
+}
+
+/// The three first changes of the last version.
+fn news(ui: &mut egui::Ui, app: &App) {
+    let Some(rel) = app.releases.first() else {
+        return;
+    };
+    ui.label(RichText::new(format!("What's new in {}", rel.label())).font(semibold(15.0)));
+    let points: Vec<&str> = rel
+        .notes
+        .lines()
+        .filter_map(|l| l.strip_prefix("• "))
+        .collect();
+    let lines = match points.is_empty() {
+        true => rel.notes.lines().filter(|l| !l.trim().is_empty()).collect(),
+        false => points,
+    };
+    for line in lines.into_iter().take(3) {
+        ui.add(egui::Label::new(line).truncate());
+    }
+}
+
+fn about(ui: &mut egui::Ui, app: &App) {
+    for para in app.description.split("\n\n").map(str::trim) {
+        if !para.is_empty() {
+            ui.label(para);
+        }
+    }
+}
+
+fn job_error(
+    ui: &mut egui::Ui,
+    app: &App,
+    jobs: &Mutex<HashMap<String, Job>>,
+    action: &mut Option<(App, Op)>,
+) {
     if let Some(job) = jobs.lock().unwrap().get(&app.id)
         && let Some(err) = &job.error
         && !job.running
@@ -1770,54 +2032,18 @@ fn details(
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.colored_label(RED, err);
+                if job.in_use
+                    && accent_button(ui, "Close it and update")
+                        .on_hover_text("The app closes, updates and opens again")
+                        .clicked()
+                {
+                    *action = Some((app.clone(), Op::CloseAndUpdate));
+                }
             });
     }
-    if let Some(a) = db.apps.get(&app.id).and_then(|r| notify::advise(app, r)) {
-        ui.add_space(6.0);
-        let color = match a.kind {
-            Kind::Fix => RED,
-            Kind::Update => GREEN,
-            Kind::Wait | Kind::Blocked | Kind::Winget => AMBER,
-        };
-        ui.colored_label(ink(ui, color), a.line());
-    }
-    if !app.flaws.is_empty() {
-        ui.add_space(12.0);
-        known_flaws(ui, app);
-    }
-    ui.add_space(14.0);
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-        maturity_chip(ui, app.maturity.as_ref(), true);
-        for t in &app.topics {
-            let color = accent(ui.visuals());
-            chip(ui, topic_name(catalog, t), color);
-        }
-        chip(ui, &app.license, ui.visuals().weak_text_color());
-    });
-    ui.add_space(12.0);
-    ui.label(RichText::new(&app.summary).font(semibold(15.0)).strong());
-    for para in app
-        .description
-        .split("\n\n")
-        .filter(|p| !p.trim().is_empty())
-    {
-        ui.add_space(4.0);
-        ui.label(para.trim());
-    }
+}
 
-    if !app.releases.is_empty() {
-        ui.add_space(14.0);
-        whats_new(ui, app, db);
-    }
-
-    ui.add_space(14.0);
-    section_label(ui, "LINKS");
-    catalog_link(ui, "Website", &app.homepage);
-    catalog_link(ui, "Source code", &app.source_code);
-
-    ui.add_space(10.0);
-    section_label(ui, "INFORMATION");
+fn information(ui: &mut egui::Ui, app: &App, db: &Db) {
     egui::Grid::new("meta")
         .num_columns(2)
         .spacing([14.0, 6.0])
@@ -1868,7 +2094,9 @@ fn details(
                 ui.end_row();
             }
         });
+}
 
+fn job_log(ui: &mut egui::Ui, app: &App, jobs: &Mutex<HashMap<String, Job>>) {
     if let Some(job) = jobs.lock().unwrap().get(&app.id)
         && !job.log.is_empty()
     {
@@ -1958,7 +2186,6 @@ fn flaw_line(ui: &mut egui::Ui, f: &Flaw) {
 /// The last versions of an app, newest first, the first one open. Versions the user does not
 /// have yet are marked, when both can be compared.
 fn whats_new(ui: &mut egui::Ui, app: &App, db: &Db) {
-    section_label(ui, "WHAT'S NEW");
     let installed = db.apps.get(&app.id).and_then(|rec| rec.version.as_deref());
     for (i, rel) in app.releases.iter().enumerate() {
         let mut title = format!("{} · {}", rel.label(), rel.date);
@@ -2033,7 +2260,7 @@ fn icon(ui: &mut egui::Ui, app: &App, size: f32) {
     }
 }
 
-/// Install / Open / Remove, or the progress of a running job. `full` adds Remove (details pane).
+/// Install / Open / Remove, or the progress of a running job. `full` is for the page of the app.
 fn action_buttons(
     ui: &mut egui::Ui,
     app: &App,
@@ -2061,7 +2288,7 @@ fn action_buttons(
                 ui.spinner();
                 ui.weak(match job.op {
                     Op::Install => "Installing…",
-                    Op::Update => "Updating…",
+                    Op::Update | Op::CloseAndUpdate => "Updating…",
                     Op::Remove => "Removing…",
                 });
             }
@@ -2072,10 +2299,15 @@ fn action_buttons(
         let update = install::update_for(app, rec);
         if let Some(inst) = update {
             // The newer version is the thing to do here; opening the old one stays possible.
-            let button = accent_button(ui, "Update").on_hover_text(format!(
+            let new = install::new_version(inst, rec);
+            let text = match full {
+                true => format!("Update to {}", notify::short(new)),
+                false => "Update".to_owned(),
+            };
+            let button = accent_button(ui, &text).on_hover_text(format!(
                 "{} → {}{}",
                 rec.version.as_deref().unwrap_or("?"),
-                install::new_version(inst, rec),
+                new,
                 match inst.kind {
                     InstallerKind::Winget { .. } => " (checked by winget, not by Rubigo)",
                     _ => "",
@@ -2097,20 +2329,7 @@ fn action_buttons(
                 *launch = Some(app.id.clone());
             }
         }
-        if full {
-            let remove = ui
-                .add(
-                    egui::Button::new(RichText::new("Remove").color(RED))
-                        .corner_radius(round())
-                        .stroke(Stroke::new(1.0, RED.gamma_multiply(0.6)))
-                        .fill(Color32::TRANSPARENT)
-                        .min_size(vec2(72.0, 28.0)),
-                )
-                .on_hover_text("Uninstall this app");
-            if remove.clicked() {
-                *action = Some((app.clone(), Op::Remove));
-            }
-        } else if rec.run.is_empty() && update.is_none() {
+        if !full && rec.run.is_empty() && update.is_none() {
             ui.colored_label(ink(ui, GREEN), icon_text("\u{E73E}", "✔", "Installed"));
         }
     } else if match full {
