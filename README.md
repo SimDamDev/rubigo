@@ -135,6 +135,14 @@ For each installed app with a newer version, Rubigo gives one of four answers:
 These answers are for the files the catalog pins. For a winget app, Rubigo only says that winget has a
 newer version, and only in its window, never in a notification.
 
+### Known problems
+
+Some apps do not work well on some versions of Windows, because of a bug that is not fixed yet. The
+catalog can say so. The page of the app then shows **Known problem** above its description, only on a
+computer with one of these versions, with a link to follow the bug. There are two levels: part of the
+app may not work, or the whole app may not work. You can install the app anyway. This is not about
+security: the published flaws have their own box.
+
 On Windows, tick **Tell me, even when Rubigo is closed** on the Updates page to get these answers as
 a notification. It is off by default. The task scheduler of Windows then runs `rubigo notify` every
 6 hours: it reads the catalog, says each answer once, installs nothing and ends. Untick the box before

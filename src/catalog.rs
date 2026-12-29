@@ -94,6 +94,10 @@ pub struct App {
     /// none was found, not that the app is safe.
     #[serde(default)]
     pub flaws: Vec<Flaw>,
+    /// What is known not to work well on some systems. Not about security, and never a reason to
+    /// refuse an install.
+    #[serde(default)]
+    pub problems: Vec<Problem>,
     /// How settled the project is, when the catalog knows.
     #[serde(default)]
     pub maturity: Option<Maturity>,
@@ -191,6 +195,73 @@ impl Flaw {
     pub fn serious(&self) -> bool {
         matches!(self.severity.as_str(), "critical" | "high")
     }
+}
+
+/// Something that does not work on some systems, written by hand in the app's file. It stays until it
+/// is taken out of the catalog. Every field but the text may be missing or unknown: one bad entry must
+/// not cost the user the whole catalog.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Problem {
+    /// `partial` (part of the app may fail) or `broken` (the app may not work at all).
+    #[serde(default)]
+    pub level: String,
+    /// `windows`, `linux` or `macos`.
+    #[serde(default)]
+    pub platform: String,
+    /// First version of Windows that has it, as `winver` shows it: "26300.10251".
+    #[serde(default)]
+    pub from: Option<String>,
+    /// First version of Windows that no longer has it.
+    #[serde(default)]
+    pub before: Option<String>,
+    pub text: String,
+    /// Where to follow it.
+    #[serde(default)]
+    pub url: String,
+    /// When it was last looked at.
+    #[serde(default)]
+    pub date: String,
+}
+
+impl Problem {
+    pub fn broken(&self) -> bool {
+        self.level == "broken"
+    }
+
+    /// Is the system `os`, at this version of Windows, one that has the problem? No when the entry
+    /// names versions and one of them, or that of the system, cannot be read.
+    fn touches(&self, os: &str, windows: Option<(u32, u32)>) -> bool {
+        let compare = |bound: &Option<String>, ok: fn((u32, u32), (u32, u32)) -> bool| match bound {
+            None => true,
+            Some(b) => matches!((windows, windows_build(b)), (Some(v), Some(b)) if ok(v, b)),
+        };
+        self.platform == os
+            && compare(&self.from, |v, from| v >= from)
+            && compare(&self.before, |v, before| v < before)
+    }
+}
+
+/// "26300.10251" -> (26300, 10251)
+fn windows_build(text: &str) -> Option<(u32, u32)> {
+    let (build, revision) = text.split_once('.')?;
+    Some((build.parse().ok()?, revision.parse().ok()?))
+}
+
+/// The version of Windows of this computer, read once. None on the other systems.
+fn this_windows() -> Option<(u32, u32)> {
+    #[cfg(windows)]
+    {
+        static VERSION: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
+        *VERSION.get_or_init(|| {
+            let key = windows_registry::LOCAL_MACHINE
+                .open(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion")
+                .ok()?;
+            let build = key.get_string("CurrentBuildNumber").ok()?;
+            Some((build.trim().parse().ok()?, key.get_u32("UBR").ok()?))
+        })
+    }
+    #[cfg(not(windows))]
+    None
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -343,6 +414,15 @@ impl Installer {
 }
 
 impl App {
+    /// The known problems of this app on this computer, the worst first.
+    pub fn problems_here(&self) -> Vec<&Problem> {
+        let mut here: Vec<_> = (self.problems.iter())
+            .filter(|p| p.touches(std::env::consts::OS, this_windows()))
+            .collect();
+        here.sort_by_key(|p| !p.broken());
+        here
+    }
+
     pub fn platforms(&self) -> Vec<Platform> {
         let mut out: Vec<Platform> = Vec::new();
         for i in &self.installers {
@@ -810,6 +890,57 @@ mod tests {
     fn fixture_index_parses() {
         let cat = parse_index(INDEX).unwrap();
         assert!(cat.apps.is_empty());
+    }
+
+    fn problem(json: serde_json::Value) -> Problem {
+        serde_json::from_value(json).unwrap()
+    }
+
+    #[test]
+    fn a_problem_touches_only_the_versions_it_names() {
+        let p = problem(serde_json::json!({
+            "level": "broken", "platform": "windows", "from": "26300.10251", "before": "28000.1",
+            "text": "x"
+        }));
+        for (version, touched) in [
+            ((26200, 99999), false),
+            ((26300, 9711), false),
+            ((26300, 10250), false),
+            ((26300, 10251), true),
+            ((26300, 10253), true),
+            ((26340, 1), true),
+            ((28000, 0), true),
+            ((28000, 1), false),
+        ] {
+            assert_eq!(p.touches("windows", Some(version)), touched, "{version:?}");
+        }
+        assert!(!p.touches("windows", None));
+        assert!(!p.touches("linux", None));
+    }
+
+    #[test]
+    fn a_problem_without_versions_touches_the_whole_system() {
+        let p = problem(serde_json::json!({"platform": "linux", "text": "x"}));
+        assert!(p.touches("linux", None) && !p.touches("windows", Some((26300, 1))));
+        assert!(!p.broken());
+    }
+
+    /// The catalog can say more than this version of Rubigo understands.
+    #[test]
+    fn an_unknown_problem_does_not_break_the_catalog() {
+        let p = problem(serde_json::json!({
+            "level": "new", "platform": "haiku", "from": "soon", "text": "x", "more": [1]
+        }));
+        assert!(!p.broken() && !p.touches("windows", Some((26300, 1))));
+        let unreadable = problem(serde_json::json!({
+            "platform": "windows", "from": "11", "text": "x"
+        }));
+        assert!(!unreadable.touches("windows", Some((26300, 1))));
+    }
+
+    #[test]
+    fn the_version_of_windows_is_readable_on_windows_only() {
+        assert_eq!(this_windows().is_some(), cfg!(windows));
     }
 
     #[test]
