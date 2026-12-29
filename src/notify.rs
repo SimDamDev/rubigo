@@ -408,6 +408,18 @@ mod tests {
         assert_eq!(title, "Wait before you update these apps");
     }
 
+    /// Changes the task scheduler of this computer: run it by hand, with `--ignored`.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn windows_takes_the_task_and_removes_it() {
+        assert!(!enabled(), "the user has the task: leave it alone");
+        set_enabled(true).unwrap();
+        let on = enabled();
+        set_enabled(false).unwrap();
+        assert!(on && !enabled());
+    }
+
     #[cfg(windows)]
     #[test]
     fn names_cannot_leave_their_place_in_the_xml() {

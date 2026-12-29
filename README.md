@@ -119,6 +119,20 @@ file. Rubigo looks for it when it starts, then every half hour, or when you clic
 updates**. When it is later than yours, **Update and restart** appears above the menu. This works for a
 Windows copy installed with the setup program; the other copies get a link to the release page.
 
+### Should I update?
+
+For each installed app with a newer version, Rubigo gives one of four answers:
+
+- **update now**: the new version ends a published security flaw;
+- **you can update**: the new version passed the checks of the catalog;
+- **wait**: the version is too recent, the catalog has not checked it yet;
+- **do not update**: the version did not pass the checks.
+
+On Windows, tick **Tell me, even when Rubigo is closed** on the Updates page to get these answers as
+a notification. It is off by default. The task scheduler of Windows then runs `rubigo notify` every
+6 hours: it reads the catalog, says each answer once, installs nothing and ends. Untick the box before
+you uninstall Rubigo, so that the task goes too.
+
 ## Usage
 
 ```sh
@@ -128,6 +142,7 @@ rubigo install org.qgis.qgis
 rubigo run org.qgis.qgis
 rubigo update                   # every app, or: rubigo update <id>
 rubigo remove org.qgis.qgis
+rubigo notify                   # Windows: tell what is new in a notification
 rubigo --strict install com.getartcraft.GridCraft   # only if pinned in the catalog
 rubigo --catalog ../launcher-catalog    # use a local catalog checkout (or index.json, or a URL)
 ```
