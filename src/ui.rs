@@ -1062,24 +1062,7 @@ impl eframe::App for LauncherApp {
                             ui.colored_label(ink(ui, AMBER), a.line());
                         }
                     }
-                    let winget: Vec<&str> = advices
-                        .iter()
-                        .filter(|(_, a)| a.kind == Kind::Winget)
-                        .map(|(_, a)| a.name.as_str())
-                        .collect();
-                    if !winget.is_empty() {
-                        ui.add_space(4.0);
-                        ui.label(format!(
-                            "Checked by winget, not by Rubigo: {}",
-                            winget.join(", ")
-                        ));
-                    }
-                    if self.queue.is_empty() && !apps.is_empty() {
-                        ui.add_space(6.0);
-                        if accent_button(ui, "Update all").clicked() {
-                            self.queue = apps.iter().map(|a| a.id.clone()).collect();
-                        }
-                    } else if !self.queue.is_empty() {
+                    if !self.queue.is_empty() {
                         ui.add_space(6.0);
                         if ui
                             .button("Stop after this one")
@@ -1153,66 +1136,108 @@ impl eframe::App for LauncherApp {
                         let cols = (((width + GAP) / (CARD_MIN_WIDTH + GAP)) as usize).max(1);
                         let card_w = (width - GAP * (cols - 1) as f32) / cols as f32;
                         ui.spacing_mut().item_spacing = vec2(GAP, GAP);
-                        // The open app takes the whole width, in place of its row; the other apps
-                        // of that row move below it.
-                        let open = self
-                            .selected
-                            .as_ref()
-                            .and_then(|id| apps.iter().position(|a| &a.id == id));
-                        let above = open.map_or(apps.len(), |i| i / cols * cols);
-                        let app = open.map(|i| apps.remove(i));
-                        let (above, below) = apps.split_at(above);
-                        let mut clicked = None;
-                        let mut tiles = |ui: &mut egui::Ui, apps: &[&App]| {
-                            for row in apps.chunks(cols) {
+                        // On the page of the updates, what Rubigo checked comes first, and what it
+                        // did not check stays apart.
+                        let updates = !searching && self.view == View::Updates;
+                        let mut groups = vec![("", std::mem::take(&mut apps))];
+                        if updates {
+                            let advices = notify::advices(shown.iter().copied(), &db);
+                            let kind = |app: &&App| {
+                                let found = advices.iter().find(|(id, _)| *id == app.id);
+                                found.map(|(_, a)| a.kind)
+                            };
+                            let (winget, mut own): (Vec<&App>, Vec<&App>) = (groups.remove(0).1)
+                                .into_iter()
+                                .partition(|a| kind(a) == Some(Kind::Winget));
+                            // A fixed flaw goes before everything else. The sort keeps the names.
+                            own.sort_by_key(kind);
+                            groups.push(("Checked by Rubigo", own));
+                            groups.push(("Checked by winget, not by Rubigo", winget));
+                            groups.retain(|(_, apps)| !apps.is_empty());
+                        }
+                        for (n, (title, mut apps)) in groups.into_iter().enumerate() {
+                            if updates {
                                 ui.horizontal(|ui| {
-                                    for app in row {
-                                        let size = vec2(card_w, CARD_HEIGHT);
-                                        if card(
-                                            ui,
-                                            app,
-                                            catalog,
-                                            size,
-                                            &db,
-                                            &self.jobs,
-                                            &mut action,
-                                            &mut launch,
-                                        ) {
-                                            clicked = Some(app.id.clone());
+                                    ui.label(RichText::new(title).font(semibold(17.0)).strong());
+                                    if self.queue.is_empty() {
+                                        let text = match apps.len() {
+                                            1 => "Update it".to_owned(),
+                                            n => format!("Update these {n}"),
+                                        };
+                                        // One coloured button on the page: the first group.
+                                        let all = match n {
+                                            0 => accent_button(ui, &text),
+                                            _ => outline_button(ui, &text),
+                                        };
+                                        if all.clicked() {
+                                            self.queue =
+                                                apps.iter().map(|a| a.id.clone()).collect();
                                         }
                                     }
                                 });
                             }
-                        };
-                        tiles(ui, above);
-                        let page = app.map(|app| {
-                            sheet(
-                                ui,
-                                app,
-                                catalog,
-                                &db,
-                                &self.jobs,
-                                &mut sheet_action,
-                                &mut sheet_launch,
-                            )
-                        });
-                        tiles(ui, below);
-                        if let Some((rect, close)) = page {
-                            if std::mem::take(&mut self.opened) {
-                                // The top matters most when the page is taller than the window.
-                                let height = rect.height().min(ui.clip_rect().height());
-                                let seen =
-                                    Rect::from_min_size(rect.min, vec2(rect.width(), height));
-                                ui.scroll_to_rect(seen, None);
+                            // The open app takes the whole width, in place of its row; the other apps
+                            // of that row move below it.
+                            let open = self
+                                .selected
+                                .as_ref()
+                                .and_then(|id| apps.iter().position(|a| &a.id == id));
+                            let above = open.map_or(apps.len(), |i| i / cols * cols);
+                            let app = open.map(|i| apps.remove(i));
+                            let (above, below) = apps.split_at(above);
+                            let mut clicked = None;
+                            let mut tiles = |ui: &mut egui::Ui, apps: &[&App]| {
+                                for row in apps.chunks(cols) {
+                                    ui.horizontal(|ui| {
+                                        for app in row {
+                                            let size = vec2(card_w, CARD_HEIGHT);
+                                            if card(
+                                                ui,
+                                                app,
+                                                catalog,
+                                                size,
+                                                updates,
+                                                &db,
+                                                &self.jobs,
+                                                &mut action,
+                                                &mut launch,
+                                            ) {
+                                                clicked = Some(app.id.clone());
+                                            }
+                                        }
+                                    });
+                                }
+                            };
+                            tiles(ui, above);
+                            let page = app.map(|app| {
+                                sheet(
+                                    ui,
+                                    app,
+                                    catalog,
+                                    &db,
+                                    &self.jobs,
+                                    &mut sheet_action,
+                                    &mut sheet_launch,
+                                )
+                            });
+                            tiles(ui, below);
+                            if let Some((rect, close)) = page {
+                                if std::mem::take(&mut self.opened) {
+                                    // The top matters most when the page is taller than the window.
+                                    let height = rect.height().min(ui.clip_rect().height());
+                                    let seen =
+                                        Rect::from_min_size(rect.min, vec2(rect.width(), height));
+                                    ui.scroll_to_rect(seen, None);
+                                }
+                                if close {
+                                    self.selected = None;
+                                }
                             }
-                            if close {
-                                self.selected = None;
+                            if clicked.is_some() {
+                                self.selected = clicked;
+                                self.opened = true;
+                                ui.data_mut(|d| d.remove::<String>(asked_to_remove()));
                             }
-                        }
-                        if clicked.is_some() {
-                            self.selected = clicked;
-                            self.opened = true;
-                            ui.data_mut(|d| d.remove::<String>(asked_to_remove()));
                         }
                         let mut tools: Vec<_> = unlock.iter().collect();
                         tools.sort();
@@ -1650,13 +1675,14 @@ fn card_version<'a>(app: &'a App, db: &'a Db) -> Option<&'a str> {
     Some(&version[start..])
 }
 
-/// One app tile in the grid. Returns true when the tile itself (not a button) was clicked.
+/// One app tile in the grid. With `updates`, it says what changes and what to do. Returns true when the tile itself (not a button) was clicked.
 #[allow(clippy::too_many_arguments)]
 fn card(
     ui: &mut egui::Ui,
     app: &App,
     catalog: &Catalog,
     size: Vec2,
+    updates: bool,
     db: &Db,
     jobs: &Mutex<HashMap<String, Job>>,
     action: &mut Option<(App, Op)>,
@@ -1666,6 +1692,10 @@ fn card(
     // top and keep their own clicks.
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let v = ui.visuals().clone();
+    let advice = match db.apps.get(&app.id) {
+        Some(rec) if updates => notify::advise(app, rec),
+        _ => None,
+    };
     let hovered = ui.rect_contains_pointer(rect);
     let stroke = if hovered {
         Stroke::new(1.0, accent(&v).gamma_multiply(0.7))
@@ -1696,7 +1726,9 @@ fn card(
                 ui.horizontal(|ui| {
                     // The version first, on the right: a long name is cut, never the version.
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if let Some(version) = card_version(app, db) {
+                        if let Some(version) = card_version(app, db)
+                            && advice.is_none()
+                        {
                             ui.weak(RichText::new(version).small());
                         }
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -1709,6 +1741,13 @@ fn card(
                         });
                     });
                 });
+                if let Some(a) = &advice {
+                    let old = card_version(app, db).unwrap_or("?");
+                    let text = format!("{} → {}", notify::short(old), notify::short(&a.version));
+                    ui.add(egui::Label::new(RichText::new(text).size(14.0)).truncate())
+                        .on_hover_text(format!("{old} → {}", a.version));
+                    return;
+                }
                 let by = if app.developer.is_empty() {
                     app.license.clone()
                 } else {
@@ -1732,6 +1771,14 @@ fn card(
             .is_some_and(|job| !job.running && job.error.is_some());
         if failed {
             chip(ui, "Failed, see why", RED);
+        } else if let Some(a) = &advice {
+            match a.kind {
+                Kind::Fix => ui.colored_label(ink(ui, RED), "Fixes a security flaw"),
+                Kind::Update => {
+                    ui.colored_label(ink(ui, GREEN), icon_text("\u{E73E}", "✔", a.what_to_do()))
+                }
+                _ => ui.weak("Not checked by Rubigo"),
+            };
         } else if app.flaws.iter().any(Flaw::serious) {
             chip(ui, "⚠ Security flaw", RED);
         } else if maturity_chip(ui, app.maturity.as_ref(), false) {
@@ -1743,7 +1790,13 @@ fn card(
             chip(ui, topic_name(catalog, t), v.weak_text_color());
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            action_buttons(ui, app, db, jobs, action, launch, false);
+            let busy = jobs.lock().unwrap().get(&app.id).is_some_and(|j| j.running);
+            if advice.is_none() || busy {
+                action_buttons(ui, app, db, jobs, action, launch, false);
+            } else if plain_button(ui, "Update").clicked() {
+                // The coloured button of this page is the one above the group.
+                *action = Some((app.clone(), Op::Update));
+            }
         });
     }
 
@@ -2247,9 +2300,8 @@ fn action_buttons(
         if let Some(inst) = update {
             // The newer version is the thing to do here; opening the old one stays possible.
             let new = install::new_version(inst, rec);
-            let start = new.find(|c: char| c.is_ascii_digit()).unwrap_or(0);
             let text = match full {
-                true => format!("Update to {}", &new[start..]),
+                true => format!("Update to {}", notify::short(new)),
                 false => "Update".to_owned(),
             };
             let button = accent_button(ui, &text).on_hover_text(format!(
