@@ -3,6 +3,7 @@
 mod catalog;
 mod found;
 mod install;
+mod notify;
 mod paths;
 mod selfupdate;
 mod ui;
@@ -22,6 +23,8 @@ commands:
   update [id]     update an app, or every app, to the version pinned in the catalog
   remove <id>     uninstall an app
   run <id>        launch an installed app
+  updates         open the graphical launcher on the Updates page
+  notify          tell what is new about the installed apps in a notification (Windows)
 
 --strict only installs downloads pinned in the catalog (exact file + SHA-256), never \"latest\".
 
@@ -49,7 +52,9 @@ fn main() -> Result<()> {
         install::set_strict(true);
     }
     match args.first().map(String::as_str) {
-        None => gui(source),
+        None => gui(source, false),
+        Some("updates") => gui(source, true),
+        Some("notify") => notify::run(&source),
         Some("-h" | "--help") => {
             println!("{USAGE}");
             Ok(())
@@ -58,7 +63,7 @@ fn main() -> Result<()> {
     }
 }
 
-fn gui(source: String) -> Result<()> {
+fn gui(source: String, updates: bool) -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Rubigo")
@@ -78,7 +83,7 @@ fn gui(source: String) -> Result<()> {
     eframe::run_native(
         "ch.simdam.launcher",
         options,
-        Box::new(move |cc| Ok(Box::new(ui::LauncherApp::new(cc, source)))),
+        Box::new(move |cc| Ok(Box::new(ui::LauncherApp::new(cc, source, updates)))),
     )
     .map_err(|e| anyhow!("{e}"))
 }

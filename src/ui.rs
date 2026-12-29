@@ -15,6 +15,7 @@ use crate::catalog::{
 };
 use crate::found;
 use crate::install::{self, Db, Event};
+use crate::notify::{self, Kind};
 use crate::selfupdate;
 
 const ACCENT: Color32 = Color32::from_rgb(124, 92, 255);
@@ -161,13 +162,16 @@ pub struct LauncherApp {
     hidden: HashSet<String>,
     /// The update of Rubigo itself, once started.
     self_job: Arc<Mutex<Option<Job>>>,
+    /// Does Windows run `rubigo notify` for this user? None until it answers.
+    #[cfg(windows)]
+    notices: Arc<Mutex<Option<bool>>>,
     /// The colour last given to the title bar of Windows.
     #[cfg(windows)]
     title_bar: Option<Color32>,
 }
 
 impl LauncherApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, source: String) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, source: String, updates: bool) -> Self {
         egui_extras::install_image_loaders(&cc.egui_ctx);
         setup_fonts(&cc.egui_ctx);
         setup_style(&cc.egui_ctx);
@@ -181,16 +185,30 @@ impl LauncherApp {
             focused: true,
             jobs: Arc::default(),
             toasts: Arc::default(),
-            view: View::Discover,
+            view: if updates {
+                View::Updates
+            } else {
+                View::Discover
+            },
             query: String::new(),
             selected: None,
             queue: VecDeque::new(),
             hidden: HashSet::new(),
             self_job: Arc::default(),
             #[cfg(windows)]
+            notices: Arc::default(),
+            #[cfg(windows)]
             title_bar: None,
         };
         app.reload(&cc.egui_ctx);
+        #[cfg(windows)]
+        {
+            let notices = app.notices.clone();
+            std::thread::spawn(move || {
+                let on = notify::enabled();
+                *notices.lock().unwrap() = Some(on);
+            });
+        }
         app
     }
 
@@ -382,6 +400,31 @@ impl LauncherApp {
                         job.error = Some(format!("{e:#}"));
                     }
                 }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    /// Switch the notifications on or off, and show one so that the user knows how they look.
+    #[cfg(windows)]
+    fn set_notices(&self, ctx: &egui::Context, on: bool) {
+        let (notices, toasts, ctx) = (self.notices.clone(), self.toasts.clone(), ctx.clone());
+        *notices.lock().unwrap() = None;
+        std::thread::spawn(move || {
+            let result = notify::set_enabled(on).and_then(|()| {
+                if on {
+                    notify::show(
+                        "Rubigo will tell you here",
+                        "Update, wait, or a security flaw is fixed: you will know what to do.",
+                    )?;
+                }
+                Ok(())
+            });
+            let now = notify::enabled();
+            *notices.lock().unwrap() = Some(now);
+            if let Err(e) = result {
+                let text = format!("Could not change the notifications: {e:#}");
+                toasts.lock().unwrap().push(Toast::new(text, false));
             }
             ctx.request_repaint();
         });
@@ -878,6 +921,8 @@ impl eframe::App for LauncherApp {
         let mut action: Option<(App, Op)> = None;
         let mut launch: Option<String> = None;
         let mut close_details = false;
+        #[cfg(windows)]
+        let mut switch_notices = None;
 
         if let Some(app) = selected {
             egui::Panel::right("details")
@@ -980,6 +1025,31 @@ impl eframe::App for LauncherApp {
                     }
                 }
                 if !searching && self.view == View::Updates {
+                    #[cfg(windows)]
+                    {
+                        let state = *self.notices.lock().unwrap();
+                        let mut on = state.unwrap_or(false);
+                        ui.add_space(6.0);
+                        let clicked = ui
+                            .add_enabled(
+                                state.is_some(),
+                                egui::Checkbox::new(&mut on, "Tell me, even when Rubigo is closed"),
+                            )
+                            .on_hover_text(
+                                "Windows starts Rubigo for a moment every 6 hours to read the \
+                                 catalog. It installs nothing.",
+                            )
+                            .clicked();
+                        if clicked {
+                            switch_notices = Some(on);
+                        }
+                    }
+                    for (_, a) in notify::advices(shown.iter().copied(), &db) {
+                        if matches!(a.kind, Kind::Wait | Kind::Blocked) {
+                            ui.add_space(4.0);
+                            ui.colored_label(ink(ui, AMBER), a.line());
+                        }
+                    }
                     if self.queue.is_empty() && !apps.is_empty() {
                         ui.add_space(6.0);
                         if accent_button(ui, "Update all").clicked() {
@@ -1135,6 +1205,10 @@ impl eframe::App for LauncherApp {
         drop(loaded);
         if let Some((Err(e), name)) = launch_result {
             self.toast(format!("Could not open {name}: {e:#}"), false);
+        }
+        #[cfg(windows)]
+        if let Some(on) = switch_notices {
+            self.set_notices(&ctx, on);
         }
         if close_details {
             self.selected = None;
@@ -1674,6 +1748,15 @@ fn details(
                 ui.set_width(ui.available_width());
                 ui.colored_label(RED, err);
             });
+    }
+    if let Some(a) = db.apps.get(&app.id).and_then(|r| notify::advise(app, r)) {
+        ui.add_space(6.0);
+        let color = match a.kind {
+            Kind::Fix => RED,
+            Kind::Update => GREEN,
+            Kind::Wait | Kind::Blocked => AMBER,
+        };
+        ui.colored_label(ink(ui, color), a.line());
     }
     if !app.flaws.is_empty() {
         ui.add_space(12.0);

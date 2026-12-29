@@ -441,7 +441,7 @@ fn gone(mut present: impl FnMut() -> Option<bool>, tries: u32, wait: Duration) -
 }
 
 /// Keep Windows from flashing a console window for a background command.
-fn hide_console(cmd: &mut Command) {
+pub fn hide_console(cmd: &mut Command) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

@@ -3527,6 +3527,7 @@ dependencies = [
  "sha2",
  "tar",
  "tempfile",
+ "windows",
  "windows-registry",
  "windows-sys 0.61.2",
  "winresource",
