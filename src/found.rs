@@ -21,7 +21,9 @@ pub struct Program {
 
 /// The records of `db`, plus one for each app that is installed without Rubigo.
 pub fn merge(db: &Db, apps: &[App]) -> Db {
-    merge_programs(db, apps, &programs())
+    let mut all = merge_programs(db, apps, &programs());
+    install::add_offers(&mut all);
+    all
 }
 
 fn merge_programs(db: &Db, apps: &[App], programs: &[Program]) -> Db {
@@ -151,6 +153,7 @@ fn record(app: &App, program: &Program) -> Option<Installed> {
         run: program.exe.iter().cloned().collect(),
         dir: None,
         files: Vec::new(),
+        offered: None,
     })
 }
 

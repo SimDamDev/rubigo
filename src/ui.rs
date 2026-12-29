@@ -245,7 +245,16 @@ impl LauncherApp {
             let mut toast = None;
             match crate::catalog::load(&source) {
                 Ok((catalog, warning)) => {
-                    let merged = found::merge(&db.lock().unwrap().clone(), &catalog.apps);
+                    let look = || found::merge(&db.lock().unwrap().clone(), &catalog.apps);
+                    // winget takes seconds to answer: show the catalog before asking.
+                    *all.lock().unwrap() = look();
+                    *loaded.lock().unwrap() = Loaded::Ready {
+                        catalog: catalog.clone(),
+                        warning: warning.clone(),
+                    };
+                    ctx.request_repaint();
+                    install::refresh_offers();
+                    let merged = look();
                     let updates = catalog
                         .apps
                         .iter()
@@ -270,7 +279,6 @@ impl LauncherApp {
                         toast = Some(Toast::new(text, true));
                     }
                     *all.lock().unwrap() = merged;
-                    *loaded.lock().unwrap() = Loaded::Ready { catalog, warning };
                 }
                 Err(e) => {
                     let mut loaded = loaded.lock().unwrap();
@@ -1044,11 +1052,24 @@ impl eframe::App for LauncherApp {
                             switch_notices = Some(on);
                         }
                     }
-                    for (_, a) in notify::advices(shown.iter().copied(), &db) {
+                    let advices = notify::advices(shown.iter().copied(), &db);
+                    for (_, a) in &advices {
                         if matches!(a.kind, Kind::Wait | Kind::Blocked) {
                             ui.add_space(4.0);
                             ui.colored_label(ink(ui, AMBER), a.line());
                         }
+                    }
+                    let winget: Vec<&str> = advices
+                        .iter()
+                        .filter(|(_, a)| a.kind == Kind::Winget)
+                        .map(|(_, a)| a.name.as_str())
+                        .collect();
+                    if !winget.is_empty() {
+                        ui.add_space(4.0);
+                        ui.label(format!(
+                            "Checked by winget, not by Rubigo: {}",
+                            winget.join(", ")
+                        ));
                     }
                     if self.queue.is_empty() && !apps.is_empty() {
                         ui.add_space(6.0);
@@ -1586,8 +1607,10 @@ fn card_version<'a>(app: &'a App, db: &'a Db) -> Option<&'a str> {
     let pinned = || {
         install::candidates(app)
             .into_iter()
-            .map(install::pinned_version)
-            .find(|v| !v.is_empty())
+            .find_map(|i| match &i.kind {
+                InstallerKind::Download(d) => d.version.as_deref(),
+                _ => None,
+            })
     };
     let version = installed
         .or_else(pinned)
@@ -1754,7 +1777,7 @@ fn details(
         let color = match a.kind {
             Kind::Fix => RED,
             Kind::Update => GREEN,
-            Kind::Wait | Kind::Blocked => AMBER,
+            Kind::Wait | Kind::Blocked | Kind::Winget => AMBER,
         };
         ui.colored_label(ink(ui, color), a.line());
     }
@@ -1836,7 +1859,7 @@ fn details(
                 }
                 if let Some(inst) = install::update_for(app, rec) {
                     ui.weak("Update");
-                    ui.colored_label(accent(ui.visuals()), install::pinned_version(inst));
+                    ui.colored_label(accent(ui.visuals()), install::new_version(inst, rec));
                     ui.end_row();
                 }
             } else if let Some(inst) = install::candidates(app).first() {
@@ -2050,9 +2073,13 @@ fn action_buttons(
         if let Some(inst) = update {
             // The newer version is the thing to do here; opening the old one stays possible.
             let button = accent_button(ui, "Update").on_hover_text(format!(
-                "{} → {}",
+                "{} → {}{}",
                 rec.version.as_deref().unwrap_or("?"),
-                install::pinned_version(inst)
+                install::new_version(inst, rec),
+                match inst.kind {
+                    InstallerKind::Winget { .. } => " (checked by winget, not by Rubigo)",
+                    _ => "",
+                }
             ));
             if button.clicked() {
                 *action = Some((app.clone(), Op::Update));

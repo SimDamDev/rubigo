@@ -112,7 +112,10 @@ On Windows, **Installed** also lists the apps of the catalog that were already o
 Rubigo reads the list of installed programs of Windows and compares the names. It can open them, and
 update those whose setup program is in the catalog.
 
-Flatpak, winget and Homebrew apps are updated by those tools, not by Rubigo.
+For the apps that come from winget (Firefox, VLC, 7-Zip…), Rubigo asks winget which ones have a newer
+version, and shows the same **Update** button. winget checks those versions, not Rubigo: the Updates
+page says so. Flatpak and Homebrew apps are updated by those tools; Rubigo does not say when they have
+a newer version.
 
 Rubigo updates itself too. The signed catalog names its current release, with the SHA-256 of each
 file. Rubigo looks for it when it starts, then every half hour, or when you click **Check for
@@ -127,6 +130,9 @@ For each installed app with a newer version, Rubigo gives one of four answers:
 - **you can update**: the new version passed the checks of the catalog;
 - **wait**: the version is too recent, the catalog has not checked it yet;
 - **do not update**: the version did not pass the checks.
+
+These answers are for the files the catalog pins. For a winget app, Rubigo only says that winget has a
+newer version, and only in its window, never in a notification.
 
 On Windows, tick **Tell me, even when Rubigo is closed** on the Updates page to get these answers as
 a notification. It is off by default. The task scheduler of Windows then runs `rubigo notify` every

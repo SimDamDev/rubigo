@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 use anyhow::Result;
 
-use crate::catalog::App;
+use crate::catalog::{App, InstallerKind};
 use crate::install::{self, Db, Installed};
 use crate::{found, paths};
 
@@ -22,6 +22,9 @@ pub enum Kind {
     Wait,
     /// A newer version exists and did not pass the checks.
     Blocked,
+    /// winget has a newer version. The catalog did not check it. Shown in the window only: the
+    /// notification never asks winget.
+    Winget,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -46,6 +49,7 @@ impl Advice {
             Kind::Update => "you can update",
             Kind::Wait => "wait, it is too recent to be checked",
             Kind::Blocked => "do not update, it did not pass the checks",
+            Kind::Winget => "newer version, checked by winget, not by Rubigo",
         };
         format!("{} {}: {what}", self.name, self.number())
     }
@@ -60,7 +64,10 @@ pub fn advise(app: &App, rec: &Installed) -> Option<Advice> {
     };
     let have = rec.version.as_deref()?;
     if let Some(inst) = install::update_for(app, rec) {
-        let new = install::pinned_version(inst);
+        let new = install::new_version(inst, rec);
+        if matches!(inst.kind, InstallerKind::Winget { .. }) {
+            return Some(advice(Kind::Winget, new));
+        }
         // The flaw was in the pin before `fix.version`: a copy at that version or later is safe.
         let fixes = app
             .fix
@@ -111,6 +118,10 @@ fn message(news: &[&Advice]) -> Option<(String, String)> {
             Kind::Blocked => (
                 format!("Do not update {name} yet"),
                 format!("Version {v} did not pass the checks. Keep the one you have."),
+            ),
+            Kind::Winget => (
+                format!("winget has a newer {name}"),
+                format!("Version {v} was checked by winget, not by Rubigo."),
             ),
         });
     }
@@ -337,6 +348,7 @@ mod tests {
             run: vec![],
             dir: None,
             files: vec![],
+            offered: None,
         }
     }
 

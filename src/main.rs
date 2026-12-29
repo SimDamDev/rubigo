@@ -116,6 +116,7 @@ fn cli(source: &str, cmd: &str, id: Option<&str>) -> Result<()> {
     }
     match cmd {
         "list" => {
+            install::refresh_offers();
             let db = found::merge(&db, &cat.apps);
             for app in &cat.apps {
                 let via = install::candidates(app).first().map(|i| i.kind.label());
@@ -167,17 +168,24 @@ fn cli(source: &str, cmd: &str, id: Option<&str>) -> Result<()> {
                 }
             }
             let (mut done, mut failed) = (0, 0);
+            install::refresh_offers();
+            let mut known = db.clone();
+            install::add_offers(&mut known);
             for app in cat.apps.iter().filter(|a| id.is_none_or(|id| a.id == id)) {
-                let Some(rec) = db.apps.get(&app.id) else {
+                let Some(rec) = known.apps.get(&app.id) else {
                     continue;
                 };
                 let Some(inst) = install::update_for(app, rec) else {
                     continue;
                 };
                 match install::install(app, inst, Some(rec), &report) {
-                    Ok(rec) => {
-                        println!("updated {} to {}", app.name, install::pinned_version(inst));
-                        db.apps.insert(app.id.clone(), rec);
+                    Ok(new) => {
+                        println!(
+                            "updated {} to {}",
+                            app.name,
+                            install::new_version(inst, rec)
+                        );
+                        db.apps.insert(app.id.clone(), new);
                         db.save()?;
                         done += 1;
                     }
