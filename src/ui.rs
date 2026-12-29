@@ -13,6 +13,7 @@ use crate::catalog::{
     App, Catalog, Flaw, InstallerKind, LauncherFile, LauncherRelease, Maturity, Platform,
     SignatureStatus,
 };
+use crate::close;
 use crate::found;
 use crate::install::{self, Db, Event};
 use crate::notify::{self, Kind};
@@ -89,6 +90,8 @@ fn round_card() -> u8 {
 enum Op {
     Install,
     Update,
+    /// The app runs: close it, update it, open it again.
+    CloseAndUpdate,
     Remove,
 }
 
@@ -98,6 +101,8 @@ struct Job {
     progress: Option<f32>,
     log: Vec<String>,
     error: Option<String>,
+    /// The update failed because the app runs.
+    in_use: bool,
 }
 
 struct Toast {
@@ -326,6 +331,7 @@ impl LauncherApp {
                 progress: None,
                 log: Vec::new(),
                 error: None,
+                in_use: false,
             },
         );
         std::thread::spawn(move || {
@@ -342,9 +348,22 @@ impl LauncherApp {
                 Op::Install => try_install(&app, &report).map(|rec| {
                     db.lock().unwrap().apps.insert(app.id.clone(), rec);
                 }),
-                Op::Update => {
+                Op::Update | Op::CloseAndUpdate => {
                     let rec = all.lock().unwrap().apps.get(&app.id).cloned();
-                    try_update(&app, rec, &report).map(|rec| {
+                    let closed = match rec.as_ref().and_then(|r| r.dir.as_deref()) {
+                        Some(dir) if op == Op::CloseAndUpdate => close::close_app(dir),
+                        _ => Ok(()),
+                    };
+                    let reopen = op == Op::CloseAndUpdate && closed.is_ok();
+                    let done = closed.and_then(|()| try_update(&app, rec.clone(), &report));
+                    // It was open before: open it again, in its new version or in the old one.
+                    if reopen
+                        && let Some(rec) = done.as_ref().ok().or(rec.as_ref())
+                        && let Err(e) = install::launch(rec)
+                    {
+                        report(Event::Log(format!("Could not open it again: {e:#}")));
+                    }
+                    done.map(|rec| {
                         db.lock().unwrap().apps.insert(app.id.clone(), rec);
                     })
                 }
@@ -362,10 +381,14 @@ impl LauncherApp {
             rescan(&loaded, &db, &all);
             let (text, ok) = match (&result, op) {
                 (Ok(()), Op::Install) => (format!("{} is installed", app.name), true),
-                (Ok(()), Op::Update) => (format!("{} is up to date", app.name), true),
+                (Ok(()), Op::Update | Op::CloseAndUpdate) => {
+                    (format!("{} is up to date", app.name), true)
+                }
                 (Ok(()), Op::Remove) => (format!("{} was removed", app.name), true),
                 (Err(_), Op::Install) => (format!("Could not install {}", app.name), false),
-                (Err(_), Op::Update) => (format!("Could not update {}", app.name), false),
+                (Err(_), Op::Update | Op::CloseAndUpdate) => {
+                    (format!("Could not update {}", app.name), false)
+                }
                 (Err(_), Op::Remove) => (format!("Could not remove {}", app.name), false),
             };
             toasts.lock().unwrap().push(Toast::new(text, ok));
@@ -374,7 +397,12 @@ impl LauncherApp {
                 job.progress = None;
                 if let Err(e) = result {
                     job.log.push(format!("Error: {e:#}"));
-                    job.error = Some(format!("{e:#}"));
+                    job.in_use = e.downcast_ref::<close::InUse>().is_some();
+                    job.error = Some(if job.in_use {
+                        format!("{} is open", app.name)
+                    } else {
+                        format!("{e:#}")
+                    });
                 }
             }
             ctx.request_repaint();
@@ -390,6 +418,7 @@ impl LauncherApp {
             progress: None,
             log: Vec::new(),
             error: None,
+            in_use: false,
         });
         std::thread::spawn(move || {
             let report = |ev: Event| {
@@ -1770,6 +1799,13 @@ fn details(
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.colored_label(RED, err);
+                if job.in_use
+                    && accent_button(ui, "Close it and update")
+                        .on_hover_text("The app closes, updates and opens again")
+                        .clicked()
+                {
+                    *action = Some((app.clone(), Op::CloseAndUpdate));
+                }
             });
     }
     if let Some(a) = db.apps.get(&app.id).and_then(|r| notify::advise(app, r)) {
@@ -2061,7 +2097,7 @@ fn action_buttons(
                 ui.spinner();
                 ui.weak(match job.op {
                     Op::Install => "Installing…",
-                    Op::Update => "Updating…",
+                    Op::Update | Op::CloseAndUpdate => "Updating…",
                     Op::Remove => "Removing…",
                 });
             }
