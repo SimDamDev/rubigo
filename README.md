@@ -112,12 +112,32 @@ On Windows, **Installed** also lists the apps of the catalog that were already o
 Rubigo reads the list of installed programs of Windows and compares the names. It can open them, and
 update those whose setup program is in the catalog.
 
-Flatpak, winget and Homebrew apps are updated by those tools, not by Rubigo.
+For the apps that come from winget (Firefox, VLC, 7-Zip…), Rubigo asks winget which ones have a newer
+version, and shows the same **Update** button. winget checks those versions, not Rubigo: the Updates
+page says so. Flatpak and Homebrew apps are updated by those tools; Rubigo does not say when they have
+a newer version.
 
 Rubigo updates itself too. The signed catalog names its current release, with the SHA-256 of each
 file. Rubigo looks for it when it starts, then every half hour, or when you click **Check for
 updates**. When it is later than yours, **Update and restart** appears above the menu. This works for a
 Windows copy installed with the setup program; the other copies get a link to the release page.
+
+### Should I update?
+
+For each installed app with a newer version, Rubigo gives one of four answers:
+
+- **update now**: the new version ends a published security flaw;
+- **you can update**: the new version passed the checks of the catalog;
+- **wait**: the version is too recent, the catalog has not checked it yet;
+- **do not update**: the version did not pass the checks.
+
+These answers are for the files the catalog pins. For a winget app, Rubigo only says that winget has a
+newer version, and only in its window, never in a notification.
+
+On Windows, tick **Tell me, even when Rubigo is closed** on the Updates page to get these answers as
+a notification. It is off by default. The task scheduler of Windows then runs `rubigo notify` every
+6 hours: it reads the catalog, says each answer once, installs nothing and ends. Untick the box before
+you uninstall Rubigo, so that the task goes too.
 
 ## Usage
 
@@ -128,6 +148,7 @@ rubigo install org.qgis.qgis
 rubigo run org.qgis.qgis
 rubigo update                   # every app, or: rubigo update <id>
 rubigo remove org.qgis.qgis
+rubigo notify                   # Windows: tell what is new in a notification
 rubigo --strict install com.getartcraft.GridCraft   # only if pinned in the catalog
 rubigo --catalog ../launcher-catalog    # use a local catalog checkout (or index.json, or a URL)
 ```

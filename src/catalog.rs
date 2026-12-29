@@ -97,6 +97,12 @@ pub struct App {
     /// How settled the project is, when the catalog knows.
     #[serde(default)]
     pub maturity: Option<Maturity>,
+    /// A newer release that the catalog does not offer yet.
+    #[serde(default)]
+    pub pending: Option<Pending>,
+    /// The pinned version that ended published flaws of the one before.
+    #[serde(default)]
+    pub fix: Option<Fix>,
     pub installers: Vec<Installer>,
 }
 
@@ -120,6 +126,19 @@ impl Release {
             .find(|c: char| c.is_ascii_digit())
             .map_or(&self.version, |i| &self.version[i..])
     }
+}
+
+/// `scripts/update.py` in the catalog repo.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Pending {
+    pub version: String,
+    /// `waiting` (too recent) or `blocked` (did not pass the checks).
+    pub state: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Fix {
+    pub version: String,
 }
 
 /// How settled a project is (`scripts/maturity.py` in the catalog repo). Not a mark of quality.

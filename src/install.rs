@@ -38,6 +38,9 @@ pub struct Installed {
     /// every other file it finds there: the app or the user made it.
     #[serde(default)]
     pub files: Vec<String>,
+    /// The newer version winget has for this app. Asked again each time, so never saved.
+    #[serde(skip)]
+    pub offered: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -208,9 +211,15 @@ pub fn missing_tools(app: &App) -> Vec<&'static str> {
 
 /// The installer that updates `rec`, when the catalog pins a newer version than the installed
 /// one. It has the format of the installed one, so an update never leaves two copies behind.
-/// Flatpak, winget and Homebrew apps are never listed: the catalog does not know their version,
-/// and those tools update them.
+/// For a winget app the catalog knows no version: winget says whether there is a newer one.
+/// Flatpak and Homebrew apps are never listed: those tools update them.
 pub fn update_for<'a>(app: &'a App, rec: &Installed) -> Option<&'a Installer> {
+    if let InstallerKind::Winget { package } = &rec.installer.kind {
+        rec.offered.as_ref()?;
+        return candidates(app)
+            .into_iter()
+            .find(|i| matches!(&i.kind, InstallerKind::Winget { package: p } if p == package));
+    }
     let InstallerKind::Download(old) = &rec.installer.kind else {
         return None;
     };
@@ -224,10 +233,11 @@ pub fn update_for<'a>(app: &'a App, rec: &Installed) -> Option<&'a Installer> {
     })
 }
 
-/// The version the catalog pins for this installer.
-pub fn pinned_version(inst: &Installer) -> &str {
+/// The version that `inst`, the update found for `rec`, brings.
+pub fn new_version<'a>(inst: &'a Installer, rec: &'a Installed) -> &'a str {
     match &inst.kind {
         InstallerKind::Download(dl) => dl.version.as_deref().unwrap_or_default(),
+        InstallerKind::Winget { .. } => rec.offered.as_deref().unwrap_or_default(),
         _ => "",
     }
 }
@@ -279,6 +289,7 @@ pub fn install(
         run: Vec::new(),
         dir: None,
         files: Vec::new(),
+        offered: None,
     };
     match &inst.kind {
         InstallerKind::Flatpak {
@@ -327,6 +338,7 @@ pub fn install(
                 ],
                 report,
             )?;
+            forget_offer(package);
         }
         InstallerKind::Homebrew { package, cask } => {
             let mut args = vec!["brew", "install"];
@@ -368,6 +380,7 @@ pub fn uninstall(id: &str, rec: &Installed, report: Report) -> Result<()> {
                      Remove it in Windows Settings > Apps > Installed apps"
                 );
             }
+            forget_offer(package);
         }
         InstallerKind::Homebrew { package, cask } => {
             let mut args = vec!["brew", "uninstall"];
@@ -408,6 +421,96 @@ pub fn has_own_setup(rec: &Installed) -> bool {
         && matches!(&rec.installer.kind, InstallerKind::Download(d) if d.format == DownloadFormat::Installer)
 }
 
+/// The last answer of winget to "which programs have a newer version": the words of each line.
+static OFFERS: Mutex<Vec<Vec<String>>> = Mutex::new(Vec::new());
+
+/// Ask winget which programs of this computer have a newer version. It takes a few seconds.
+/// Without a usable answer the previous one stays.
+pub fn refresh_offers() {
+    if cfg!(windows)
+        && paths::which("winget").is_some()
+        && let Some(answer) = ask_offers(Duration::from_secs(90))
+    {
+        *OFFERS.lock().unwrap() = words_of(&answer);
+    }
+}
+
+fn ask_offers(patience: Duration) -> Option<String> {
+    // APPINSTALLER_CLI_ERROR_NO_APPLICATIONS_FOUND
+    const NOTHING: i32 = 0x8A15_0014_u32 as i32;
+    let mut cmd = Command::new("winget");
+    cmd.args(["list", "--upgrade-available", "--source", "winget"])
+        .args(["--accept-source-agreements", "--disable-interactivity"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    hide_console(&mut cmd);
+    let mut child = cmd.spawn().ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        stdout.read_to_end(&mut out).map(|_| out)
+    });
+    let start = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().ok()? {
+            break status;
+        }
+        if start.elapsed() > patience {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let out = reader.join().ok()?.ok()?;
+    match status.code()? {
+        0 => Some(String::from_utf8_lossy(&out).into_owned()),
+        NOTHING => Some(String::new()),
+        _ => None,
+    }
+}
+
+fn words_of(answer: &str) -> Vec<Vec<String>> {
+    answer
+        .lines()
+        .map(|l| l.split_whitespace().map(str::to_owned).collect())
+        .collect()
+}
+
+/// A line is "name, id, installed version, available version". The titles are in the language of
+/// Windows and the name holds spaces, so the id is what the line is read from.
+fn offer(lines: &[Vec<String>], package: &str) -> Option<String> {
+    lines.iter().find_map(|words| {
+        let id = words.iter().rposition(|w| w == package)?;
+        // "< 2.0" is what winget says when it only knows that the installed one is older.
+        let rest: Vec<&str> = words[id + 1..].iter().map(String::as_str).collect();
+        let (installed, available) = match rest[..] {
+            [installed, available] | ["<", installed, available] => (installed, available),
+            _ => return None,
+        };
+        newer(available, installed).then(|| available.to_owned())
+    })
+}
+
+/// Note in each winget app of `db` the newer version that winget has.
+pub fn add_offers(db: &mut Db) {
+    let lines = OFFERS.lock().unwrap();
+    for rec in db.apps.values_mut() {
+        if let InstallerKind::Winget { package } = &rec.installer.kind {
+            rec.offered = offer(&lines, package);
+        }
+    }
+}
+
+/// The app was just updated or removed: the last answer of winget is out of date for it.
+fn forget_offer(package: &str) {
+    OFFERS
+        .lock()
+        .unwrap()
+        .retain(|words| !words.iter().any(|w| w == package));
+}
+
 /// Does winget still list this package? `None` when winget gives no usable answer.
 fn winget_has(package: &str) -> Option<bool> {
     // APPINSTALLER_CLI_ERROR_NO_APPLICATIONS_FOUND
@@ -441,7 +544,7 @@ fn gone(mut present: impl FnMut() -> Option<bool>, tries: u32, wait: Duration) -
 }
 
 /// Keep Windows from flashing a console window for a background command.
-fn hide_console(cmd: &mut Command) {
+pub fn hide_console(cmd: &mut Command) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -1592,7 +1695,53 @@ Connection: close
             run: Vec::new(),
             dir: None,
             files: Vec::new(),
+            offered: None,
         }
+    }
+
+    #[test]
+    fn offer_reads_the_lines_of_winget() {
+        let lines = words_of(
+            "Nom                          ID                Version   Disponible\r\n\
+             ----------------------------------------------------------------\r\n\
+             7-Zip 26.05 (x64)            7zip.7zip         26.05     26.06\r\n\
+             Mozilla Firefox (x64 en-US)  Mozilla.Firefox   159.0     162.0.2\r\n\
+             Acme                         Acme.Acme         < 2.0     2.1\r\n\
+             Old                          Old.Old           3.0       2.9\r\n\
+             Odd                          Odd.Odd           Unknown   1.0\r\n\
+             Short                        Short.Short       1.0\r\n",
+        );
+        let got = |p| offer(&lines, p);
+        assert_eq!(got("7zip.7zip").as_deref(), Some("26.06"));
+        assert_eq!(got("Mozilla.Firefox").as_deref(), Some("162.0.2"));
+        assert_eq!(got("Acme.Acme").as_deref(), Some("2.1"));
+        // Never a downgrade, never a guess.
+        for p in ["Old.Old", "Odd.Odd", "Short.Short", "Mozilla", "7zip.7zi"] {
+            assert_eq!(got(p), None, "{p}");
+        }
+    }
+
+    #[test]
+    fn a_winget_app_is_updated_when_winget_offers_more() {
+        let winget = InstallerKind::Winget {
+            package: "7zip.7zip".into(),
+        };
+        let mut rec = installed(winget, Some("26.05"));
+        let app: App = serde_json::from_value(serde_json::json!({
+            "id": "a.b.c", "name": "7-Zip", "summary": "s", "license": "MIT",
+            "homepage": "https://example.org", "source_code": "https://example.org",
+            "topics": [], "installers": [
+                {"platform": crate::catalog::Platform::current(), "kind": "winget", "package": "7zip.7zip"}
+            ]
+        }))
+        .unwrap();
+        assert!(update_for(&app, &rec).is_none());
+        rec.offered = Some("26.06".into());
+        if paths::which("winget").is_some() {
+            assert_eq!(new_version(update_for(&app, &rec).unwrap(), &rec), "26.06");
+        }
+        // The answer of winget is never kept on disk.
+        assert!(!serde_json::to_string(&rec).unwrap().contains("26.06"));
     }
 
     #[test]
@@ -1602,7 +1751,7 @@ Connection: close
         let rec = installed(dl(Archive, "1.0"), Some("1.0"));
         let found = update_for(&app, &rec).unwrap();
         assert!(matches!(&found.kind, InstallerKind::Download(d) if d.format == Archive));
-        assert_eq!(pinned_version(found), "2.0");
+        assert_eq!(new_version(found, &rec), "2.0");
     }
 
     #[test]
