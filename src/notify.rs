@@ -42,6 +42,17 @@ impl Advice {
             .map_or(&self.version, |i| &self.version[i..])
     }
 
+    /// The advice alone, as a sentence.
+    pub fn what_to_do(&self) -> &'static str {
+        match self.kind {
+            Kind::Fix => "Update now, it fixes a security flaw",
+            Kind::Update => "You can update",
+            Kind::Wait => "Wait, the new version is too recent to be checked",
+            Kind::Blocked => "Do not update, the new version did not pass the checks",
+            Kind::Winget => "Newer version, checked by winget, not by Rubigo",
+        }
+    }
+
     /// One line for a list of apps.
     pub fn line(&self) -> String {
         let what = match self.kind {

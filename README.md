@@ -33,7 +33,7 @@ with the Rubigo key.
 
 Only apps that can actually be installed on your machine are listed; if some need a package
 manager you don't have (Flatpak, winget, Homebrew), the bottom of the page says how many more you'd get.
-Ctrl+F (or `/`) searches, Esc clears the search and closes the details pane.
+Ctrl+F (or `/`) searches, Esc clears the search and closes the page of the app.
 
 ## Downloads
 
