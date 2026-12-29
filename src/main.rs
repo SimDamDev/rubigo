@@ -143,6 +143,9 @@ fn cli(source: &str, cmd: &str, id: Option<&str>) -> Result<()> {
                 .iter()
                 .find(|a| a.id == id)
                 .ok_or_else(|| anyhow!("{id} is not in the catalog"))?;
+            for p in app.problems_here() {
+                eprintln!("known problem on this computer: {} {}", p.text, p.url);
+            }
             let mut last = None;
             for inst in install::candidates(app) {
                 match install::install(app, inst, db.apps.get(id), &report) {

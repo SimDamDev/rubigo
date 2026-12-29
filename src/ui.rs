@@ -10,7 +10,7 @@ use eframe::egui::{
 };
 
 use crate::catalog::{
-    App, Catalog, Flaw, InstallerKind, LauncherFile, LauncherRelease, Maturity, Platform,
+    App, Catalog, Flaw, InstallerKind, LauncherFile, LauncherRelease, Maturity, Platform, Problem,
     SignatureStatus,
 };
 use crate::close;
@@ -1781,6 +1781,12 @@ fn card(
             };
         } else if app.flaws.iter().any(Flaw::serious) {
             chip(ui, "⚠ Security flaw", RED);
+        } else if let Some(p) = app.problems_here().first() {
+            let (text, color) = match p.broken() {
+                true => ("May not work here", RED),
+                false => ("Known problem", AMBER),
+            };
+            chip(ui, text, color).on_hover_text(&p.text);
         } else if maturity_chip(ui, app.maturity.as_ref(), false) {
             // Said it all: no room for more next to Open and Update.
         } else if let Some(t) = app.topics.first()
@@ -1852,6 +1858,10 @@ fn sheet(
         if !app.flaws.is_empty() {
             ui.add_space(4.0);
             known_flaws(ui, app);
+        }
+        for p in app.problems_here() {
+            ui.add_space(4.0);
+            known_problem(ui, p);
         }
         ui.add_space(4.0);
         ui.separator();
@@ -1959,7 +1969,14 @@ fn verdict(ui: &mut egui::Ui, app: &App, db: &Db) {
             },
         ),
         (None, Some(_)) => ("Installed".to_owned(), GREEN),
-        (None, None) if runs => (format!("Works on this {}", this_computer()), GREEN),
+        (None, None) if runs => match app.problems_here().first() {
+            Some(p) if p.broken() => (format!("May not work on this {}", this_computer()), RED),
+            Some(_) => (
+                format!("Works on this {}, with a known problem", this_computer()),
+                AMBER,
+            ),
+            None => (format!("Works on this {}", this_computer()), GREEN),
+        },
         (None, None) => (format!("Made for {}", platform_names(app)), AMBER),
     };
     let text = match color == GREEN {
@@ -1976,14 +1993,25 @@ fn verdict(ui: &mut egui::Ui, app: &App, db: &Db) {
         ui.label(format!("The exact file was checked on {}", c.date))
             .on_hover_text("Its SHA-256 is in the signed catalog");
     }
-    // The catalog asks GitHub for the flaws of these projects: silence about the others.
-    if app.flaws.is_empty()
-        && app.certified.is_some()
-        && app.source_code.starts_with("https://github.com/")
-    {
-        ui.label("No published security flaw found")
-            .on_hover_text("It does not prove that the app is safe");
+    if let Some((text, hover)) = flaws_line(app) {
+        ui.label(text).on_hover_text(hover);
     }
+}
+
+/// What the catalog knows of the published flaws, in one line and its hover text.
+fn flaws_line(app: &App) -> Option<(&'static str, &'static str)> {
+    if app.flaws_unchecked {
+        return Some((
+            "Published security flaws: not all checked for this version",
+            "The description of the app says more",
+        ));
+    }
+    // The catalog asks GitHub for the flaws of these projects: silence about the others.
+    let asked = app.certified.is_some() && app.source_code.starts_with("https://github.com/");
+    (asked && app.flaws.is_empty()).then_some((
+        "No published security flaw found",
+        "It does not prove that the app is safe",
+    ))
 }
 
 /// The three first changes of the last version.
@@ -2169,6 +2197,35 @@ fn known_flaws(ui: &mut egui::Ui, app: &App) {
                         flaw_line(ui, f);
                     }
                 });
+        });
+}
+
+/// A known problem of the app on this computer. The user can install the app anyway.
+fn known_problem(ui: &mut egui::Ui, p: &Problem) {
+    let (title, color) = match p.broken() {
+        true => ("Known problem: this app may not work on this computer", RED),
+        false => (
+            "Known problem: part of this app may not work on this computer",
+            AMBER,
+        ),
+    };
+    egui::Frame::new()
+        .fill(color.gamma_multiply(0.14))
+        .corner_radius(8)
+        .inner_margin(egui::Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(title).strong().color(ink(ui, color)));
+            ui.label(&p.text);
+            ui.horizontal_wrapped(|ui| {
+                if !p.url.is_empty() {
+                    catalog_link(ui, "Follow this problem", &p.url);
+                }
+                ui.weak("Not a security flaw");
+                if !p.date.is_empty() {
+                    ui.weak(format!("· checked on {}", p.date));
+                }
+            });
         });
 }
 
@@ -2362,6 +2419,24 @@ fn link_allowed(url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_flaw_found_is_not_said_when_some_were_not_checked() {
+        let line = |more: &str| {
+            let app: App = serde_json::from_str(&format!(
+                r#"{{"id":"a","name":"A","summary":"","license":"MIT","homepage":"","topics":[],
+                "source_code":"https://github.com/a/a","installers":[],
+                "certified":{{"level":"pinned","date":"2026-12-29"}}{more}}}"#
+            ))
+            .unwrap();
+            flaws_line(&app).map(|(text, _)| text)
+        };
+        assert_eq!(line(""), Some("No published security flaw found"));
+        assert_eq!(
+            line(r#","flaws_unchecked":true"#),
+            Some("Published security flaws: not all checked for this version")
+        );
+    }
 
     #[test]
     fn flaws_title_counts_the_serious_ones_first() {
