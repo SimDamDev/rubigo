@@ -1,0 +1,58 @@
+# Mutants of pull request #63, on throwaway machines of GitHub. This branch is never merged.
+# The log is public: it shows counts only. The list of survivors leaves encrypted.
+name: mutants
+on:
+  push:
+    branches: [mutants/pr-63]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: 0
+  BASE: 5378ea2
+  HEAD: 2fdc7f94afa95a36d10ff3a39782ae74d29c9f57
+jobs:
+  mutants:
+    name: ${{ matrix.os }} ${{ matrix.shard }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-22.04]
+        shard: [0, 1, 2, 3]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev > /dev/null
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: cargo-mutants@27.1.0
+      - name: Mutants, counts only
+        run: |
+          git diff --quiet "$HEAD" -- src tests Cargo.toml Cargo.lock || { echo "not the code of the PR"; exit 1; }
+          git diff "$BASE" "$HEAD" > pr.diff
+          code=0
+          cargo mutants -o out -j 2 --in-diff pr.diff --shard ${{ matrix.shard }}/4 --timeout 120 \
+            --colors never > log.txt 2>&1 || code=$?
+          for k in caught missed timeout unviable; do
+            echo "$k: $(wc -l < "out/mutants.out/$k.txt")"
+          done | tee -a "$GITHUB_STEP_SUMMARY"
+          mkdir list && cp out/mutants.out/{caught,missed,timeout,unviable}.txt log.txt list/ || true
+          tar czf list.tgz list
+          openssl cms -encrypt -binary -aes256 -outform DER -in list.tgz -out list.cms .github/mutants.pem
+          # 0: all caught, 2: missed, 3: timeout. Anything else: the trial itself failed.
+          case $code in 0|2|3) ;; *) echo "cargo-mutants failed: $code"; exit 1 ;; esac
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: list-${{ matrix.os }}-${{ matrix.shard }}
+          path: list.cms
+          retention-days: 3
