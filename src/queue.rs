@@ -57,6 +57,14 @@ pub struct Round {
 }
 
 impl Round {
+    /// Counts an update that just ended.
+    pub fn note(&mut self, name: &str, ok: bool) {
+        match ok {
+            true => self.updated += 1,
+            false => self.failed.push(name.to_owned()),
+        }
+    }
+
     /// "3 apps updated. Not updated: Audacity, GIMP." Nothing for a round without updates.
     pub fn line(&self) -> Option<String> {
         let mut parts = Vec::new();
@@ -120,8 +128,10 @@ impl Queue {
         });
     }
 
-    /// The next thing to start: none while something runs.
-    pub fn pop(&mut self) -> Option<(String, Op)> {
+    /// The next thing to start: none while something runs. `held`: Rubigo updates itself and is
+    /// about to close, so nothing new starts.
+    pub fn pop(&mut self, held: bool) -> Option<(String, Op)> {
+        let _ = held;
         if self.jobs.lock().unwrap().values().any(|j| j.running) {
             return None;
         }
@@ -139,7 +149,7 @@ mod tests {
 
     /// What the window does with what the queue gives.
     fn start(q: &mut Queue) -> Option<String> {
-        let (id, op) = q.pop()?;
+        let (id, op) = q.pop(false)?;
         q.jobs.lock().unwrap().insert(id.clone(), Job::running(op));
         Some(id)
     }
@@ -178,6 +188,24 @@ mod tests {
         q.retain(|id, _| id == "b");
         assert!(!q.jobs.lock().unwrap().contains_key("a"));
         assert_eq!(start(&mut q).as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn nothing_starts_while_rubigo_updates_itself() {
+        let mut q = Queue::new(Jobs::default());
+        q.push("a", Op::Update);
+        assert_eq!(q.pop(true), None);
+        assert_eq!(q.pop(false), Some(("a".into(), Op::Update)));
+    }
+
+    #[test]
+    fn a_second_try_replaces_the_first() {
+        let mut round = Round::default();
+        round.note("Audacity", false);
+        round.note("Audacity", false);
+        assert_eq!(round.line().as_deref(), Some("Not updated: Audacity."));
+        round.note("Audacity", true);
+        assert_eq!(round.line().as_deref(), Some("1 app updated."));
     }
 
     #[test]

@@ -270,6 +270,25 @@ pub fn newer(new: &str, old: &str) -> bool {
     }
 }
 
+/// Try the installers in order until one succeeds.
+pub fn first_that_works(
+    installers: &[&Installer],
+    report: Report,
+    mut run: impl FnMut(&Installer) -> Result<Installed>,
+) -> Result<Installed> {
+    let mut last = anyhow!("no installer for this platform");
+    for inst in installers {
+        match run(inst) {
+            Ok(rec) => return Ok(rec),
+            Err(e) => {
+                report(Event::Log(format!("Failed: {e:#}")));
+                last = e;
+            }
+        }
+    }
+    Err(last)
+}
+
 /// Install `app`. `previous` is the record of the installed version, for an update.
 pub fn install(
     app: &App,
@@ -1130,6 +1149,46 @@ mod tests {
     }
 
     const SHA: &str = "84d89877f0d4041efb6bf91a16f0248f2fd573e6af05c19f96bedb9f882f7882";
+
+    #[test]
+    fn the_next_installer_starts_after_a_failure_but_not_after_a_no() {
+        let app: App = serde_json::from_str(
+            r#"{"id":"a","name":"A","summary":"","license":"MIT","homepage":"","source_code":"",
+                "topics":[],"installers":[{"platform":"windows","kind":"winget","package":"a"},
+                {"platform":"windows","kind":"winget","package":"b"}]}"#,
+        )
+        .unwrap();
+        let all: Vec<_> = app.installers.iter().collect();
+        let tries = |error: fn() -> anyhow::Error| {
+            let mut n = 0;
+            let result = first_that_works(&all, &|_| {}, |_| {
+                n += 1;
+                Err(error())
+            });
+            assert!(result.is_err());
+            n
+        };
+        assert_eq!(tries(|| anyhow!("no such file")), 2);
+        assert_eq!(tries(|| setup::Stopped("cancelled".into()).into()), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_setup_does_not_start_over_an_open_app() {
+        let app: App = serde_json::from_str(
+            r#"{"id":"a.b.C","name":"A","summary":"","license":"MIT","homepage":"","source_code":"",
+                "topics":[],"installers":[{"platform":"windows","kind":"download",
+                "format":"installer","url":"https://127.0.0.1:9/a.exe","version":"2.0",
+                "sha256":"00"}]}"#,
+        )
+        .unwrap();
+        let inst = &app.installers[0];
+        let mut old = installed(inst.kind.clone(), Some("1.0"));
+        // This test is a program that runs.
+        old.run = vec![std::env::current_exe().unwrap().display().to_string()];
+        let e = install(&app, inst, Some(&old), &|_| {}).unwrap_err();
+        assert!(e.to_string().contains("the app is open"), "{e:#}");
+    }
 
     #[test]
     fn gone_waits_for_a_slow_uninstaller() {

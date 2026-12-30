@@ -376,11 +376,7 @@ impl LauncherApp {
             };
             toasts.lock().unwrap().push(Toast::new(text, ok));
             if matches!(op, Op::Update | Op::CloseAndUpdate) {
-                let mut round = round.lock().unwrap();
-                match ok {
-                    true => round.updated += 1,
-                    false => round.failed.push(app.name.clone()),
-                }
+                round.lock().unwrap().note(&app.name, ok);
             }
             if let Some(job) = jobs.lock().unwrap().get_mut(&app.id) {
                 job.running = false;
@@ -457,18 +453,9 @@ impl LauncherApp {
 
 /// Try the usable installers in preference order until one succeeds.
 fn try_install(app: &App, report: install::Report) -> anyhow::Result<install::Installed> {
-    let candidates = install::candidates(app);
-    let mut last_err = anyhow::anyhow!("no installer for this platform");
-    for inst in candidates {
-        match install::install(app, inst, None, report) {
-            Ok(rec) => return Ok(rec),
-            Err(e) => {
-                report(Event::Log(format!("Failed: {e:#}")));
-                last_err = e;
-            }
-        }
-    }
-    Err(last_err)
+    install::first_that_works(&install::candidates(app), report, |inst| {
+        install::install(app, inst, None, report)
+    })
 }
 
 /// Install the newer version pinned in the catalog, with the installer that was used before.
@@ -1288,7 +1275,7 @@ impl eframe::App for LauncherApp {
                 .iter()
                 .any(|a| a.id == id && (op != Op::Update || has_update(a, &db)))
         });
-        let next = self.queue.pop().and_then(|(id, op)| {
+        let next = self.queue.pop(false).and_then(|(id, op)| {
             let app = shown.iter().find(|a| a.id == id)?;
             Some(((*app).clone(), op))
         });

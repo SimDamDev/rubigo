@@ -148,21 +148,12 @@ fn cli(source: &str, cmd: &str, id: Option<&str>) -> Result<()> {
             for p in app.problems_here() {
                 eprintln!("known problem on this computer: {} {}", p.text, p.url);
             }
-            let mut last = None;
-            for inst in install::candidates(app) {
-                match install::install(app, inst, db.apps.get(id), &report) {
-                    Ok(rec) => {
-                        println!("installed {} ({})", app.name, rec.run.join(" "));
-                        db.apps.insert(app.id.clone(), rec);
-                        return db.save();
-                    }
-                    Err(e) => {
-                        eprintln!("failed: {e:#}");
-                        last = Some(e);
-                    }
-                }
-            }
-            Err(last.unwrap_or_else(|| anyhow!("no installer for {id} on this platform")))
+            let rec = install::first_that_works(&install::candidates(app), &report, |inst| {
+                install::install(app, inst, db.apps.get(id), &report)
+            })?;
+            println!("installed {} ({})", app.name, rec.run.join(" "));
+            db.apps.insert(app.id.clone(), rec);
+            db.save()
         }
         "update" => {
             if let Some(id) = id {

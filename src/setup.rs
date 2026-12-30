@@ -14,6 +14,18 @@ const MSI_BUSY: i32 = 1618;
 /// winget: another installation runs (INSTALL_IN_PROGRESS).
 pub const WINGET_BUSY: i32 = 0x8A15_0102_u32 as i32;
 
+/// The user said no, or closed the wizard: another installer must not start in its place.
+#[derive(Debug)]
+pub struct Stopped(pub String);
+
+impl std::fmt::Display for Stopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Stopped {}
+
 /// Windows runs one installation at a time. While `run` answers `busy`, wait and run it again,
 /// for ten minutes at most.
 pub fn when_free(
@@ -158,8 +170,17 @@ pub fn run_exe(setup: &Path, update: bool, report: Report) -> Result<bool> {
     report(Event::Progress(None));
     match run_and_wait(setup, args.unwrap_or_default())? {
         None => Ok(false),
-        Some(0 | 1641 | 3010) => Ok(true),
-        Some(code) => bail!("the setup program stopped before the end (code {code})"),
+        Some(code) => exe_result(code).map(|()| true),
+    }
+}
+
+/// What the exit code of a setup program means. Nothing says why it is not zero, but the user saw
+/// its window.
+#[cfg(any(windows, test))]
+fn exe_result(code: u32) -> Result<()> {
+    match code {
+        0 | 1641 | 3010 => Ok(()),
+        code => bail!("the setup program stopped before the end (code {code})"),
     }
 }
 
@@ -266,11 +287,26 @@ mod tests {
         let say = |code: u32| winget_result(Some(code as i32)).map_err(|e| e.to_string());
         assert_eq!(say(0), Ok(()));
         assert_eq!(say(0x8A15_0109), Ok(()));
+        assert_eq!(say(0x8A15_010B), Ok(()));
         let e = say(0x8A15_008E).unwrap_err();
         assert!(e.contains("install it again"), "{e}");
         let e = say(0x8A15_FFFF).unwrap_err();
         assert!(e.contains("0x8a15ffff"), "{e}");
         assert!(winget_result(None).is_err());
+    }
+
+    #[test]
+    fn a_no_is_told_from_a_failure() {
+        let no = |r: Result<()>| r.unwrap_err().is::<Stopped>();
+        assert!(no(msi_result(Some(1602), None)));
+        assert!(!no(msi_result(Some(1603), None)));
+        assert!(no(winget_result(Some(0x8A15_010C_u32 as i32))));
+        assert!(!no(winget_result(Some(0x8A15_0101_u32 as i32))));
+        // Inno Setup and NSIS answer 1, 2 or 5 when the wizard is closed.
+        for code in [1, 2, 5] {
+            assert!(no(exe_result(code)), "{code}");
+        }
+        assert!(exe_result(3010).is_ok());
     }
 
     #[test]
