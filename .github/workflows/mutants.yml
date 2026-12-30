@@ -19,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-22.04]
+        os: [ubuntu-24.04]
         shard: [0, 1, 2, 3]
     defaults:
       run:
