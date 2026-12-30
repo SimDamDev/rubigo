@@ -2458,6 +2458,25 @@ mod tests {
         );
     }
 
+    /// An id that is not one stops the removal before anything is deleted.
+    #[test]
+    fn a_removal_that_fails_is_not_announced() {
+        let app: App = serde_json::from_value(serde_json::json!({
+            "id": "..", "name": "A", "summary": "", "license": "MIT", "homepage": "",
+            "source_code": "", "topics": [], "installers": []
+        }))
+        .unwrap();
+        let rec: install::Installed = serde_json::from_value(serde_json::json!({
+            "method": "test",
+            "installer": {"platform": "linux", "kind": "download", "format": "archive"}
+        }))
+        .unwrap();
+        assert!(try_remove(&app, &rec, &|_| {}).is_err());
+        assert!(try_install(&app, &|_| {}).is_err());
+        assert!(try_update(&app, None, &|_| {}).is_err());
+        assert!(try_update(&app, Some(rec), &|_| {}).is_err());
+    }
+
     #[test]
     fn link_allowed_accepts_web_addresses() {
         for url in [

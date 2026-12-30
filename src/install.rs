@@ -368,19 +368,7 @@ pub fn uninstall(id: &str, rec: &Installed, report: Report) -> Result<()> {
             run_cmd(&["flatpak", "uninstall", "--user", "-y", "--noninteractive", flatpak_ref], report)?
         }
         InstallerKind::Winget { package } => {
-            run_cmd(
-                &["winget", "uninstall", "--id", package, "--exact", "--silent", "--disable-interactivity"],
-                report,
-            )?;
-            // winget trusts the exit code of the app's own uninstaller, and some return 0 without
-            // doing anything when they lack administrator rights. Others go on after returning.
-            if !gone(|| winget_has(package), 10, Duration::from_secs(3)) {
-                bail!(
-                    "the app is still installed: its uninstaller probably needs administrator rights. \
-                     Remove it in Windows Settings > Apps > Installed apps"
-                );
-            }
-            forget_offer(package);
+            uninstall_winget(package, Duration::from_secs(3), report)?
         }
         InstallerKind::Homebrew { package, cask } => {
             let mut args = vec!["brew", "uninstall"];
@@ -412,6 +400,32 @@ pub fn uninstall(id: &str, rec: &Installed, report: Report) -> Result<()> {
             report(Event::Log(format!("Removed {}", dir.display())));
         }
     }
+    Ok(())
+}
+
+/// `pause`: the time between two questions to winget about what is still there.
+fn uninstall_winget(package: &str, pause: Duration, report: Report) -> Result<()> {
+    run_cmd(
+        &[
+            "winget",
+            "uninstall",
+            "--id",
+            package,
+            "--exact",
+            "--silent",
+            "--disable-interactivity",
+        ],
+        report,
+    )?;
+    // winget trusts the exit code of the app's own uninstaller, and some return 0 without
+    // doing anything when they lack administrator rights. Others go on after returning.
+    if !gone(|| winget_has(package), 10, pause) {
+        bail!(
+            "the app is still installed: its uninstaller probably needs administrator rights. \
+             Remove it in Windows Settings > Apps > Installed apps"
+        );
+    }
+    forget_offer(package);
     Ok(())
 }
 
@@ -513,8 +527,6 @@ fn forget_offer(package: &str) {
 
 /// Does winget still list this package? `None` when winget gives no usable answer.
 fn winget_has(package: &str) -> Option<bool> {
-    // APPINSTALLER_CLI_ERROR_NO_APPLICATIONS_FOUND
-    const NOT_FOUND: i32 = 0x8A15_0014_u32 as i32;
     let mut cmd = Command::new("winget");
     cmd.args(["list", "--id", package, "--exact"])
         .args(["--accept-source-agreements", "--disable-interactivity"])
@@ -522,7 +534,14 @@ fn winget_has(package: &str) -> Option<bool> {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     hide_console(&mut cmd);
-    match cmd.status().ok()?.code()? {
+    winget_found(cmd.status().ok()?.code()?)
+}
+
+/// What the exit code of `winget list --id` says of the package.
+fn winget_found(code: i32) -> Option<bool> {
+    // APPINSTALLER_CLI_ERROR_NO_APPLICATIONS_FOUND
+    const NOT_FOUND: i32 = 0x8A15_0014_u32 as i32;
+    match code {
         0 => Some(true),
         NOT_FOUND => Some(false),
         _ => None,
@@ -1875,6 +1894,97 @@ Connection: close
         let s = staging_dir(&apps.join("org.qgis.qgis"));
         assert_eq!(s.parent(), Some(apps.as_path()));
         assert_ne!(s, apps.join("org.qgis.qgis"));
+    }
+
+    /// The first question comes at once, the others after a pause.
+    #[test]
+    fn gone_leaves_time_between_two_questions() {
+        let pause = Duration::from_millis(200);
+        let start = std::time::Instant::now();
+        let mut asked = Vec::new();
+        gone(
+            || {
+                asked.push(start.elapsed());
+                Some(true)
+            },
+            3,
+            pause,
+        );
+        assert!(asked[0] < pause, "{asked:?}");
+        assert!(asked[1] >= pause && asked[2] >= pause * 2, "{asked:?}");
+    }
+
+    #[test]
+    fn only_one_code_of_winget_means_not_installed() {
+        assert_eq!(winget_found(0), Some(true));
+        assert_eq!(winget_found(0x8A15_0014_u32 as i32), Some(false));
+        for code in [1, -1, 0x8A15_0001_u32 as i32] {
+            assert_eq!(winget_found(code), None, "{code}");
+        }
+    }
+
+    /// Runs itself again with a fake winget as the only program on PATH.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn winget_is_asked_about_the_package() {
+        const WANT: &str = "RUBIGO_TEST_WANT";
+        if let Ok(want) = std::env::var(WANT) {
+            assert_eq!(format!("{:?}", winget_has("Example.App")), want);
+            // It says that the removal went well, then never says that the app is gone.
+            let e = uninstall_winget("Example.App", Duration::ZERO, &no_report).unwrap_err();
+            assert!(e.to_string().contains("still installed"), "{e}");
+            return;
+        }
+        for (code, want) in [(0, "Some(true)"), (1, "None")] {
+            let dir = tempfile::tempdir().unwrap();
+            let body = format!(
+                "#!/bin/sh\n[ \"$3\" = Example.App ] || exit 9\n\
+                 [ \"$1\" = uninstall ] && exit 0\nexit {code}\n"
+            );
+            // Written by another process: a file still open for writing here cannot be started.
+            let write = "printf %s \"$1\" > \"$2\" && chmod +x \"$2\"";
+            let written = Command::new("/bin/sh")
+                .args(["-c", write, "sh", &body])
+                .arg(dir.path().join("winget"))
+                .status();
+            assert!(written.unwrap().success());
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "install::tests::winget_is_asked_about_the_package",
+                ])
+                .env("PATH", dir.path())
+                .env(WANT, want)
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && text.contains("1 passed"), "{text}");
+        }
+    }
+
+    #[test]
+    fn only_a_setup_program_without_a_directory_has_its_own_setup() {
+        let own = |format, dir: Option<&str>| {
+            let mut dl = pinned("https://example.org/x", Some(SHA));
+            dl.format = format;
+            has_own_setup(&Installed {
+                method: String::new(),
+                installer: Installer {
+                    platform: crate::catalog::Platform::Windows,
+                    arch: Vec::new(),
+                    kind: InstallerKind::Download(dl),
+                    run: Vec::new(),
+                },
+                version: None,
+                run: Vec::new(),
+                dir: dir.map(PathBuf::from),
+                files: Vec::new(),
+                offered: None,
+            })
+        };
+        assert!(own(DownloadFormat::Installer, None));
+        assert!(!own(DownloadFormat::Installer, Some("App.app")));
+        assert!(!own(DownloadFormat::Archive, None));
     }
 
     #[test]
