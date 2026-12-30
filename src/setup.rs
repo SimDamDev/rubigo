@@ -26,6 +26,10 @@ impl std::fmt::Display for Stopped {
 
 impl std::error::Error for Stopped {}
 
+fn cancelled() -> anyhow::Error {
+    Stopped("the installation was cancelled; nothing was changed".into()).into()
+}
+
 /// Windows runs one installation at a time. While `run` answers `busy`, wait and run it again,
 /// for ten minutes at most.
 pub fn when_free(
@@ -101,7 +105,7 @@ fn msi_reason(log: &[u8]) -> Option<String> {
 fn msi_result(code: Option<i32>, reason: Option<String>) -> Result<()> {
     match (code, reason) {
         (Some(0 | 1641 | 3010), _) => Ok(()),
-        (Some(1602), _) => bail!("the installation was cancelled; nothing was changed"),
+        (Some(1602), _) => Err(cancelled()),
         (Some(MSI_BUSY), _) => {
             bail!("Windows is still busy with another installation; try again after it")
         }
@@ -119,8 +123,8 @@ pub fn winget_result(code: Option<i32>) -> Result<()> {
         bail!("the installation was interrupted");
     };
     match code as u32 {
-        // The second one: installed, with a restart of Windows still to do.
-        0 | 0x8A15_0109 => Ok(()),
+        // The last two: installed, with a restart of Windows still to do.
+        0 | 0x8A15_0109 | 0x8A15_010B => Ok(()),
         0x8A15_008E => bail!(
             "the new version uses another kind of setup program and cannot replace the old one: \
              remove the app, then install it again"
@@ -130,7 +134,7 @@ pub fn winget_result(code: Option<i32>) -> Result<()> {
         }
         0x8A15_0102 => bail!("Windows is still busy with another installation; try again after it"),
         0x8A15_010A => bail!("restart Windows, then update it again"),
-        0x8A15_010C => bail!("the installation was cancelled; nothing was changed"),
+        0x8A15_010C => Err(cancelled()),
         code => bail!("winget failed (error {code:#010x}); the log says more"),
     }
 }
@@ -180,7 +184,10 @@ pub fn run_exe(setup: &Path, update: bool, report: Report) -> Result<bool> {
 fn exe_result(code: u32) -> Result<()> {
     match code {
         0 | 1641 | 3010 => Ok(()),
-        code => bail!("the setup program stopped before the end (code {code})"),
+        code => Err(Stopped(format!(
+            "the setup program stopped before the end (code {code})"
+        ))
+        .into()),
     }
 }
 
@@ -211,7 +218,7 @@ fn run_and_wait(program: &Path, args: &str) -> Result<Option<u32>> {
     if unsafe { ShellExecuteExW(&mut info) } == 0 {
         // SAFETY: reads the error of the call just above, on the same thread.
         match unsafe { GetLastError() } {
-            ERROR_CANCELLED => bail!("the installation was cancelled; nothing was changed"),
+            ERROR_CANCELLED => return Err(cancelled()),
             code => bail!(
                 "Windows could not start {} (error {code})",
                 program.display()

@@ -59,6 +59,8 @@ pub struct Round {
 impl Round {
     /// Counts an update that just ended.
     pub fn note(&mut self, name: &str, ok: bool) {
+        // A second try replaces the first.
+        self.failed.retain(|n| n != name);
         match ok {
             true => self.updated += 1,
             false => self.failed.push(name.to_owned()),
@@ -131,8 +133,7 @@ impl Queue {
     /// The next thing to start: none while something runs. `held`: Rubigo updates itself and is
     /// about to close, so nothing new starts.
     pub fn pop(&mut self, held: bool) -> Option<(String, Op)> {
-        let _ = held;
-        if self.jobs.lock().unwrap().values().any(|j| j.running) {
+        if held || self.jobs.lock().unwrap().values().any(|j| j.running) {
             return None;
         }
         self.list.pop_front()

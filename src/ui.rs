@@ -501,6 +501,16 @@ fn has_update(app: &App, db: &Db) -> bool {
         .is_some_and(|rec| install::update_for(app, rec).is_some())
 }
 
+/// What the queue starts now. An app that was updated since by other means leaves the queue.
+fn next_job(queue: &mut Queue, apps: &[App], db: &Db, held: bool) -> Option<(App, Op)> {
+    queue.retain(|id, op| {
+        (apps.iter()).any(|a| a.id == id && (op != Op::Update || has_update(a, db)))
+    });
+    let (id, op) = queue.pop(held)?;
+    let app = apps.iter().find(|a| a.id == id)?;
+    Some((app.clone(), op))
+}
+
 /// Is there nothing left to do for `op`?
 fn done(app: &App, op: Op, db: &Db) -> bool {
     match op {
@@ -681,6 +691,25 @@ fn card_stroke(v: &egui::Visuals) -> Color32 {
 }
 
 impl eframe::App for LauncherApp {
+    /// Also called while the window is minimized, when `ui` is not: the queue must go on.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.queue.is_empty() {
+            return;
+        }
+        // Rubigo closes at the end of its own update.
+        let held = (self.self_job.lock().unwrap().as_ref()).is_some_and(|j| j.running);
+        let next = match &*self.loaded.lock().unwrap() {
+            Loaded::Ready { catalog, .. } => {
+                let db = self.all.lock().unwrap();
+                next_job(&mut self.queue, &catalog.apps, &db, held)
+            }
+            _ => None,
+        };
+        if let Some((app, op)) = next {
+            self.start(ctx, &app, op);
+        }
+    }
+
     #[cfg_attr(not(windows), allow(unused_variables))]
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         #[cfg(windows)]
@@ -1270,15 +1299,10 @@ impl eframe::App for LauncherApp {
         if let Some((app, op)) = action {
             self.queue.push(&app.id, op);
         }
-        self.queue.retain(|id, op| {
-            shown
-                .iter()
-                .any(|a| a.id == id && (op != Op::Update || has_update(a, &db)))
-        });
-        let next = self.queue.pop(false).and_then(|(id, op)| {
-            let app = shown.iter().find(|a| a.id == id)?;
-            Some(((*app).clone(), op))
-        });
+        if !self.queue.is_empty() && !self.jobs.lock().unwrap().values().any(|j| j.running) {
+            // `logic` starts the first one. The end of each one asks for the next.
+            ctx.request_repaint();
+        }
         let launch_result = launch.and_then(|id| {
             let rec = db.apps.get(&id)?;
             let name = shown.iter().find(|a| a.id == id).map(|a| a.name.clone());
@@ -1292,9 +1316,6 @@ impl eframe::App for LauncherApp {
         #[cfg(windows)]
         if let Some(on) = switch_notices {
             self.set_notices(&ctx, on);
-        }
-        if let Some((app, op)) = next {
-            self.start(&ctx, &app, op);
         }
         if want_reload {
             self.reload(&ctx);
@@ -2408,6 +2429,37 @@ fn link_allowed(url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_queue_leaves_out_what_was_updated_since() {
+        let platform = Platform::current().unwrap();
+        let app = |id: &str| -> App {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "name": id, "summary": "", "license": "MIT", "homepage": "",
+                "source_code": "", "topics": [], "installers": [{"platform": platform,
+                "kind": "download", "format": "installer", "url": "https://example.org/a",
+                "version": "2.0"}]
+            }))
+            .unwrap()
+        };
+        let apps = [app("a"), app("b")];
+        let mut db = Db::default();
+        for (app, version) in apps.iter().zip(["2.0", "1.0"]) {
+            let rec = serde_json::json!({
+                "method": "", "installer": app.installers[0], "version": version
+            });
+            db.apps
+                .insert(app.id.clone(), serde_json::from_value(rec).unwrap());
+        }
+        let jobs = Jobs::default();
+        let mut queue = Queue::new(jobs.clone());
+        queue.push("a", Op::Update);
+        queue.push("b", Op::Update);
+        assert!(next_job(&mut queue, &apps, &db, true).is_none());
+        let (next, op) = next_job(&mut queue, &apps, &db, false).unwrap();
+        assert_eq!((next.id.as_str(), op), ("b", Op::Update));
+        assert!(queue.is_empty() && !jobs.lock().unwrap().contains_key("a"));
+    }
 
     #[test]
     fn no_flaw_found_is_not_said_when_some_were_not_checked() {

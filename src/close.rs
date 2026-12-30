@@ -49,11 +49,16 @@ pub fn close_app(dir: &Path) -> Result<()> {
     }
 }
 
-/// Does this program run?
+/// Does this program run? `exe` is its full path.
 #[cfg(windows)]
 pub fn is_open(exe: &str) -> bool {
-    let _ = exe;
-    false
+    let dir = Path::new(exe).parent().map(|d| d.display().to_string());
+    dir.is_some_and(|dir| {
+        running(&dir)
+            .into_iter()
+            .filter_map(program)
+            .any(|p| p.to_lowercase() == exe.to_lowercase())
+    })
 }
 
 #[cfg(not(windows))]

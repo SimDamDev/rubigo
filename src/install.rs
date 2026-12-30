@@ -270,7 +270,7 @@ pub fn newer(new: &str, old: &str) -> bool {
     }
 }
 
-/// Try the installers in order until one succeeds.
+/// Try the installers in order until one succeeds, or until the user says no.
 pub fn first_that_works(
     installers: &[&Installer],
     report: Report,
@@ -282,6 +282,9 @@ pub fn first_that_works(
             Ok(rec) => return Ok(rec),
             Err(e) => {
                 report(Event::Log(format!("Failed: {e:#}")));
+                if e.is::<setup::Stopped>() {
+                    return Err(e);
+                }
                 last = e;
             }
         }
@@ -819,6 +822,12 @@ fn install_download(
     let file_name = safe_file_name(&res.file_name)?;
 
     if dl.format == DownloadFormat::Installer {
+        // Without its wizard, a setup program can close the app without asking: unsaved work
+        // would be lost.
+        #[cfg(windows)]
+        if previous.is_some_and(|p| p.run.first().is_some_and(|exe| crate::close::is_open(exe))) {
+            bail!("the app is open: close it, then update it again");
+        }
         let dir = paths::cache_dir().join("downloads");
         std::fs::create_dir_all(&dir)?;
         let file = dir.join(file_name);
