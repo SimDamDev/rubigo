@@ -2439,6 +2439,27 @@ mod tests {
     }
 
     #[test]
+    fn no_flaw_found_is_only_said_where_the_catalog_looked() {
+        let line = |code: &str, certified: bool, flaws: serde_json::Value| {
+            let mut app = serde_json::json!({
+                "id": "a", "name": "A", "summary": "", "license": "MIT", "homepage": "",
+                "topics": [], "installers": [], "source_code": code, "flaws": flaws
+            });
+            if certified {
+                app["certified"] = serde_json::json!({"level": "pinned", "date": "2026-12-29"});
+            }
+            flaws_line(&serde_json::from_value(app).unwrap())
+        };
+        let (github, none) = ("https://github.com/a/a", serde_json::json!([]));
+        assert!(line(github, true, none.clone()).is_some());
+        assert_eq!(line(github, false, none.clone()), None);
+        assert_eq!(line("https://gitlab.com/a/a", true, none), None);
+        let flaw = serde_json::json!([{"id": "CVE-2026-1", "severity": "high",
+            "date": "2026-10-27", "url": "https://github.com/a/b", "versions": ["1.0"]}]);
+        assert_eq!(line(github, true, flaw), None);
+    }
+
+    #[test]
     fn flaws_title_counts_the_serious_ones_first() {
         let flaw = |severity: &str, versions: &[&str]| Flaw {
             id: "CVE-2026-1".into(),
@@ -2456,6 +2477,25 @@ mod tests {
             flaws_title(&[flaw("medium", &["1.0", "1.1"]), flaw("low", &["1.1"])]),
             "2 security flaws known in version 1.0, 1.1"
         );
+    }
+
+    /// An id that is not one stops the removal before anything is deleted.
+    #[test]
+    fn a_removal_that_fails_is_not_announced() {
+        let app: App = serde_json::from_value(serde_json::json!({
+            "id": "..", "name": "A", "summary": "", "license": "MIT", "homepage": "",
+            "source_code": "", "topics": [], "installers": []
+        }))
+        .unwrap();
+        let rec: install::Installed = serde_json::from_value(serde_json::json!({
+            "method": "test",
+            "installer": {"platform": "linux", "kind": "download", "format": "archive"}
+        }))
+        .unwrap();
+        assert!(try_remove(&app, &rec, &|_| {}).is_err());
+        assert!(try_install(&app, &|_| {}).is_err());
+        assert!(try_update(&app, None, &|_| {}).is_err());
+        assert!(try_update(&app, Some(rec), &|_| {}).is_err());
     }
 
     #[test]
