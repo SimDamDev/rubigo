@@ -730,10 +730,15 @@ fn resolve(dl: &Download, report: Report) -> Result<Resolved> {
 
 /// Download a file whose SHA-256 is known to `dest`. A file that does not match is deleted.
 pub fn download_pinned(url: &str, sha256: &str, dest: &Path, report: Report) -> Result<()> {
+    download(&pinned_file(url, sha256, dest)?, dest, report)
+}
+
+/// The file at `url`, for `download` to check against `sha256`.
+fn pinned_file(url: &str, sha256: &str, dest: &Path) -> Result<Resolved> {
     if !download_url_allowed(url) {
         bail!("{url:?} is not an https address");
     }
-    let res = Resolved {
+    Ok(Resolved {
         url: url.to_string(),
         file_name: dest
             .file_name()
@@ -742,8 +747,7 @@ pub fn download_pinned(url: &str, sha256: &str, dest: &Path, report: Report) -> 
         sha256: Some(sha256.to_string()),
         version: None,
         pinned: true,
-    };
-    download(&res, dest, report)
+    })
 }
 
 /// Download `url` to `dest`, verifying the SHA-256 when one is known.
@@ -1328,6 +1332,92 @@ Connection: close
             "waited {:?} for a silent server",
             start.elapsed()
         );
+    }
+
+    /// A local server that answers "0123456789" to everything. Its SHA-256 is `SHA`.
+    fn file_server() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for s in listener.incoming() {
+                let mut s = s.unwrap();
+                let _ = s.read(&mut [0u8; 2048]);
+                let _ = s.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789",
+                );
+            }
+        });
+        format!("http://{addr}/app.exe")
+    }
+
+    /// Download from `file_server`: the result, what is on disk afterwards, and the log.
+    fn try_download(sha256: Option<&str>, pinned: bool) -> (Result<()>, Option<Vec<u8>>, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("app.exe");
+        let res = Resolved {
+            url: file_server(),
+            file_name: "app.exe".into(),
+            sha256: sha256.map(str::to_owned),
+            version: None,
+            pinned,
+        };
+        let log = Mutex::new(String::new());
+        let report = |e: Event| {
+            if let Event::Log(line) = e {
+                *log.lock().unwrap() += &line;
+            }
+        };
+        let done = download(&res, &dest, &report);
+        (done, std::fs::read(&dest).ok(), log.into_inner().unwrap())
+    }
+
+    #[test]
+    fn download_keeps_the_expected_file() {
+        for sha in [SHA.to_owned(), SHA.to_uppercase()] {
+            let (done, file, log) = try_download(Some(&sha), true);
+            done.unwrap();
+            assert_eq!(file.as_deref(), Some(&b"0123456789"[..]));
+            assert!(log.contains("matches the catalog"), "{log}");
+        }
+    }
+
+    #[test]
+    fn download_refuses_and_deletes_another_file() {
+        for pinned in [true, false] {
+            let (done, file, log) = try_download(Some(&"0".repeat(64)), pinned);
+            let e = done.unwrap_err().to_string();
+            assert!(e.contains("checksum mismatch"), "{e}");
+            assert_eq!(file, None, "the refused file is still there");
+            assert!(!log.contains("matches"), "{log}");
+        }
+    }
+
+    /// Only a hash of the catalog may be called so.
+    #[test]
+    fn download_says_where_the_hash_comes_from() {
+        let (done, _, log) = try_download(Some(SHA), false);
+        assert!(done.is_ok() && log.contains("what GitHub reports"), "{log}");
+        let (done, _, log) = try_download(None, false);
+        assert!(done.is_ok() && log.contains("No checksum"), "{log}");
+    }
+
+    /// The setup program of Rubigo itself takes this way.
+    #[test]
+    fn download_pinned_checks_the_hash_it_was_given() {
+        let file = pinned_file("https://example.org/x.exe", SHA, Path::new("d/y.exe")).unwrap();
+        assert_eq!(file.url, "https://example.org/x.exe");
+        assert_eq!(file.sha256.as_deref(), Some(SHA));
+        assert_eq!(file.file_name, "y.exe");
+        assert!(file.pinned);
+    }
+
+    #[test]
+    fn download_pinned_refuses_a_good_file_without_https() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("setup.exe");
+        let e = download_pinned(&file_server(), SHA, &dest, &no_report).unwrap_err();
+        assert!(e.to_string().contains("not an https address"), "{e}");
+        assert!(!dest.exists());
     }
 
     #[test]
