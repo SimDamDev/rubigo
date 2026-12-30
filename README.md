@@ -86,7 +86,7 @@ it fails:
 | `flatpak` | `flatpak install --user` from Flathub (Flathub remote is added per-user if missing) |
 | `winget` | `winget install --id … --exact --silent` |
 | `homebrew` | `brew install [--cask]` |
-| `download` | fetched by the launcher itself, over https only: the exact file and SHA-256 pinned in the signed catalog, or else the latest GitHub release (checked only against GitHub's own digest); then AppImage/binary made executable, `.zip`/`.tar.gz` extracted, a Windows `.msi` installed without its wizard, or another native installer opened |
+| `download` | fetched by the launcher itself, over https only: the exact file and SHA-256 pinned in the signed catalog, or else the latest GitHub release (checked only against GitHub's own digest); then AppImage/binary made executable, `.zip`/`.tar.gz` extracted, a Windows `.msi` installed without its wizard, or another native installer opened and waited for (an update skips the wizard of NSIS and Inno Setup installers) |
 
 Apps whose downloads are all pinned carry `certified: pinned` in the catalog and show
 "pinned release, checked <date>" in their details. In **strict mode** (`--strict` or
@@ -103,7 +103,9 @@ is recorded in `installed.json` in the same directory.
 ## Updates
 
 When the catalog pins a newer version than the installed one, the app shows an **Update** button,
-and the Updates tab counts them. Nothing is updated without your click. The update keeps the
+and the Updates tab counts them. Nothing is updated without your click. Whatever you click, one app is
+installed at a time and the others wait; when Windows is busy with another installation, Rubigo waits
+too. At the end, the page says what was updated and what was not. The update keeps the
 format you installed, and the files the app added to its own directory. If the app is running, the
 update stops and the installed version stays in place; **Close it and update** closes the app,
 updates it and opens it again. A window that asks about unsaved work is never forced to close. Rubigo never replaces a version with an

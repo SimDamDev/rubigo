@@ -15,8 +15,22 @@ pub struct Program {
     pub name: String,
     pub version: Option<String>,
     pub publisher: String,
-    /// Its executable, when the entry names one.
+    /// Its executable, when the entry names one. Else its shortcut in the Start menu.
     pub exe: Option<String>,
+    /// Installed for all the users of this computer, not only for this one.
+    pub everyone: bool,
+}
+
+impl Program {
+    /// The command that opens it. The Explorer opens shortcuts: they are not programs.
+    fn run(&self) -> Vec<String> {
+        match &self.exe {
+            Some(link) if link.to_lowercase().ends_with(".lnk") => {
+                vec!["explorer.exe".into(), link.clone()]
+            }
+            exe => exe.iter().cloned().collect(),
+        }
+    }
 }
 
 /// The records of `db`, plus one for each app that is installed without Rubigo.
@@ -39,7 +53,7 @@ fn merge_programs(db: &Db, apps: &[App], programs: &[Program]) -> Db {
                     rec.version = program.version.clone();
                 }
                 if rec.run.is_empty() {
-                    rec.run = program.exe.iter().cloned().collect();
+                    rec.run = program.run();
                 }
             }
             None => {
@@ -55,6 +69,19 @@ fn merge_programs(db: &Db, apps: &[App], programs: &[Program]) -> Db {
 /// Does Windows still list this app?
 pub fn listed(name: &str, developer: &str) -> bool {
     programs().iter().any(|p| same(name, developer, p))
+}
+
+/// Is the copy in place installed for all the users? False when this user also has their own.
+pub fn for_everyone(name: &str, developer: &str) -> bool {
+    all_for_everyone(name, developer, &programs())
+}
+
+fn all_for_everyone(name: &str, developer: &str, programs: &[Program]) -> bool {
+    let mut copies = programs
+        .iter()
+        .filter(|p| same(name, developer, p))
+        .peekable();
+    copies.peek().is_some() && copies.all(|p| p.everyone)
 }
 
 /// The entry of `app`. Of several (an old version left behind), the latest.
@@ -150,7 +177,7 @@ fn record(app: &App, program: &Program) -> Option<Installed> {
         method: "found on this computer".into(),
         installer,
         version: program.version.clone(),
-        run: program.exe.iter().cloned().collect(),
+        run: program.run(),
         dir: None,
         files: Vec::new(),
         offered: None,
@@ -187,8 +214,9 @@ fn programs() -> Vec<Program> {
         r"Software\Microsoft\Windows\CurrentVersion\Uninstall",
         r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
     ];
+    let links = shortcuts();
     let mut out = Vec::new();
-    for root in [CURRENT_USER, LOCAL_MACHINE] {
+    for (root, everyone) in [(CURRENT_USER, false), (LOCAL_MACHINE, true)] {
         for path in PATHS {
             let Ok(list) = root.open(path) else { continue };
             let Ok(keys) = list.keys() else { continue };
@@ -197,15 +225,52 @@ fn programs() -> Vec<Program> {
                 let Some(name) = text("DisplayName") else {
                     continue;
                 };
+                let link = words(&name).concat();
+                let link = links.iter().find(|(l, _)| *l == link);
                 out.push(Program {
                     name,
                     version: text("DisplayVersion"),
                     publisher: text("Publisher").unwrap_or_default(),
                     exe: text("DisplayIcon")
                         .and_then(|i| exe_of(&i))
-                        .filter(|p| std::path::Path::new(p).is_file()),
+                        .filter(|p| std::path::Path::new(p).is_file())
+                        .or_else(|| link.map(|(_, path)| path.clone())),
+                    everyone,
                 });
             }
+        }
+    }
+    out
+}
+
+/// The shortcuts of the Start menu: the plain name and the file of each.
+#[cfg(windows)]
+fn shortcuts() -> Vec<(String, String)> {
+    fn walk(dir: &std::path::Path, depth: u8, out: &mut Vec<(String, String)>) {
+        for path in std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+        {
+            if path.is_dir() {
+                if depth > 0 {
+                    walk(&path, depth - 1, out);
+                }
+            } else if path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+                && let (Some(name), Some(file)) = (path.file_stem(), path.to_str())
+            {
+                out.push((plain(&name.to_string_lossy()), file.to_owned()));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for root in ["APPDATA", "ProgramData"] {
+        if let Some(root) = std::env::var_os(root) {
+            let menu = std::path::Path::new(&root).join(r"Microsoft\Windows\Start Menu\Programs");
+            walk(&menu, 2, &mut out);
         }
     }
     out
@@ -221,7 +286,37 @@ mod tests {
             version: Some(version.into()),
             publisher: publisher.into(),
             exe: None,
+            everyone: false,
         }
+    }
+
+    #[test]
+    fn a_shortcut_is_opened_by_the_explorer() {
+        let open = |exe: Option<&str>| {
+            let exe = exe.map(str::to_owned);
+            Program {
+                exe,
+                ..Program::default()
+            }
+            .run()
+        };
+        assert_eq!(open(Some(r"C:\a\b.exe")), [r"C:\a\b.exe"]);
+        assert_eq!(open(Some(r"C:\a\B.lnk")), ["explorer.exe", r"C:\a\B.lnk"]);
+        assert!(open(None).is_empty());
+    }
+
+    #[test]
+    fn a_copy_for_everyone_is_told_from_a_personal_one() {
+        let mine = program("LightCraft", "", "0.21.1");
+        let shared = Program {
+            everyone: true,
+            ..mine.clone()
+        };
+        let ask = |list: &[Program]| all_for_everyone("LightCraft", "", list);
+        assert!(ask(std::slice::from_ref(&shared)));
+        assert!(!ask(std::slice::from_ref(&mine)));
+        assert!(!ask(&[shared, mine]));
+        assert!(!ask(&[]));
     }
 
     #[test]

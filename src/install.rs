@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::catalog::{App, Download, DownloadFormat, Installer, InstallerKind};
-use crate::paths;
+use crate::{found, paths, setup};
 
 pub enum Event {
     Log(String),
@@ -324,20 +324,22 @@ pub fn install(
             rec.run = vec!["flatpak".into(), "run".into(), flatpak_ref.clone()];
         }
         InstallerKind::Winget { package } => {
-            run_cmd(
-                &[
-                    "winget",
-                    "install",
-                    "--id",
-                    package,
-                    "--exact",
-                    "--silent",
-                    "--accept-package-agreements",
-                    "--accept-source-agreements",
-                    "--disable-interactivity",
-                ],
-                report,
-            )?;
+            let argv = [
+                "winget",
+                "install",
+                "--id",
+                package,
+                "--exact",
+                "--silent",
+                "--accept-package-agreements",
+                "--accept-source-agreements",
+                "--disable-interactivity",
+            ];
+            let pause = Duration::from_secs(10);
+            let code = setup::when_free(setup::WINGET_BUSY, pause, report, || {
+                Ok(run_status(&argv, report)?.code())
+            })?;
+            setup::winget_result(code)?;
             forget_offer(package);
         }
         InstallerKind::Homebrew { package, cask } => {
@@ -581,6 +583,14 @@ pub fn launch(rec: &Installed) -> Result<()> {
 
 /// Run a command to completion, streaming its output lines to `report`.
 fn run_cmd(argv: &[&str], report: Report) -> Result<()> {
+    let status = run_status(argv, report)?;
+    if !status.success() {
+        bail!("{} failed ({status})", argv[0]);
+    }
+    Ok(())
+}
+
+fn run_status(argv: &[&str], report: Report) -> Result<ExitStatus> {
     report(Event::Log(format!("$ {}", argv.join(" "))));
     report(Event::Progress(None));
     let mut cmd = Command::new(argv[0]);
@@ -598,11 +608,7 @@ fn run_cmd(argv: &[&str], report: Report) -> Result<()> {
         s.spawn(|| stream_lines(stderr, report));
         stream_lines(stdout, report);
     });
-    let status = child.wait()?;
-    if !status.success() {
-        bail!("{} failed ({status})", argv[0]);
-    }
-    Ok(())
+    Ok(child.wait()?)
 }
 
 fn stream_lines(r: impl Read, report: Report) {
@@ -806,8 +812,16 @@ fn install_download(
             return Ok(());
         }
         if cfg!(windows) && res.file_name.to_lowercase().ends_with(".msi") {
-            install_msi(&file, report)?;
+            let everyone = found::for_everyone(&app.name, &app.developer);
+            setup::install_msi(&file, everyone, report)?;
             let _ = std::fs::remove_file(&file);
+            return Ok(());
+        }
+        #[cfg(windows)]
+        if res.file_name.to_lowercase().ends_with(".exe") {
+            if setup::run_exe(&file, previous.is_some(), report)? {
+                let _ = std::fs::remove_file(&file);
+            }
             return Ok(());
         }
         report(Event::Log(
@@ -942,33 +956,6 @@ fn list_files(root: &Path) -> Result<Vec<String>> {
     walk(root, "", &mut out)?;
     out.sort();
     Ok(out)
-}
-
-/// Installs a Windows package without its wizard: Windows shows a progress bar, and asks for
-/// permission when the package needs it. Returns once the package is installed.
-fn install_msi(msi: &Path, report: Report) -> Result<()> {
-    report(Event::Log(
-        "Installing; Windows may ask for your permission".into(),
-    ));
-    report(Event::Progress(None));
-    let status = Command::new("msiexec")
-        .arg("/i")
-        .arg(msi)
-        .args(["/passive", "/norestart"])
-        .status()
-        .context("starting msiexec")?;
-    msi_result(status.code())
-}
-
-/// 1641 and 3010 mean installed, with a restart of Windows still to do.
-fn msi_result(code: Option<i32>) -> Result<()> {
-    match code {
-        Some(0 | 1641 | 3010) => Ok(()),
-        Some(1602) => bail!("the installation was cancelled; nothing was changed"),
-        Some(1618) => bail!("Windows is busy with another installation; try again after it"),
-        Some(code) => bail!("Windows could not install the package (msiexec error {code})"),
-        None => bail!("the installation was interrupted"),
-    }
 }
 
 /// macOS: mount a DMG, copy the .app it contains to ~/Applications (no admin rights needed) and
@@ -1143,26 +1130,6 @@ mod tests {
     }
 
     const SHA: &str = "84d89877f0d4041efb6bf91a16f0248f2fd573e6af05c19f96bedb9f882f7882";
-
-    #[test]
-    fn msi_counts_as_installed_only_when_windows_says_so() {
-        for ok in [0, 1641, 3010] {
-            assert!(msi_result(Some(ok)).is_ok(), "{ok}");
-        }
-        for ko in [Some(1602), Some(1603), Some(1618), Some(1620), None] {
-            assert!(msi_result(ko).is_err(), "{ko:?}");
-        }
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn a_broken_msi_is_an_error() {
-        let dir = tempfile::tempdir().unwrap();
-        let msi = dir.path().join("a b.msi");
-        std::fs::write(&msi, b"not a package").unwrap();
-        let e = install_msi(&msi, &|_| {}).unwrap_err().to_string();
-        assert!(e.contains("1620"), "{e}");
-    }
 
     #[test]
     fn gone_waits_for_a_slow_uninstaller() {

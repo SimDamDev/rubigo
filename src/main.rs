@@ -6,7 +6,9 @@ mod found;
 mod install;
 mod notify;
 mod paths;
+mod queue;
 mod selfupdate;
+mod setup;
 mod ui;
 
 use anyhow::{Result, anyhow, bail};

@@ -1,6 +1,6 @@
 //! egui front end.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -17,6 +17,7 @@ use crate::close;
 use crate::found;
 use crate::install::{self, Db, Event};
 use crate::notify::{self, Kind};
+use crate::queue::{Job, Jobs, Op, Queue};
 use crate::selfupdate;
 
 const ACCENT: Color32 = Color32::from_rgb(124, 92, 255);
@@ -86,25 +87,6 @@ fn round_card() -> u8 {
     if mac() { 12 } else { 8 }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Op {
-    Install,
-    Update,
-    /// The app runs: close it, update it, open it again.
-    CloseAndUpdate,
-    Remove,
-}
-
-struct Job {
-    op: Op,
-    running: bool,
-    progress: Option<f32>,
-    log: Vec<String>,
-    error: Option<String>,
-    /// The update failed because the app runs.
-    in_use: bool,
-}
-
 struct Toast {
     text: String,
     ok: bool,
@@ -156,15 +138,16 @@ pub struct LauncherApp {
     /// The version of Rubigo the user was already told about.
     announced: Arc<Mutex<Option<String>>>,
     focused: bool,
-    jobs: Arc<Mutex<HashMap<String, Job>>>,
+    jobs: Jobs,
     toasts: Arc<Mutex<Vec<Toast>>>,
     view: View,
     query: String,
     selected: Option<String>,
     /// The page of the selected app was opened just now: bring it into view.
     opened: bool,
-    /// What "Update all" still has to do. One at a time: Windows refuses two setups at once.
-    queue: VecDeque<String>,
+    /// What is still to do, whatever button asked for it. One at a time: Windows refuses two
+    /// setups at once.
+    queue: Queue,
     /// The maturities the user chose to hide.
     hidden: HashSet<String>,
     /// The update of Rubigo itself, once started.
@@ -182,6 +165,7 @@ impl LauncherApp {
         egui_extras::install_image_loaders(&cc.egui_ctx);
         setup_fonts(&cc.egui_ctx);
         setup_style(&cc.egui_ctx);
+        let jobs = Jobs::default();
         let app = Self {
             source,
             loaded: Arc::new(Mutex::new(Loaded::Loading)),
@@ -190,7 +174,7 @@ impl LauncherApp {
             checked: Arc::new(Mutex::new((Instant::now(), false))),
             announced: Arc::default(),
             focused: true,
-            jobs: Arc::default(),
+            jobs: jobs.clone(),
             toasts: Arc::default(),
             view: if updates {
                 View::Updates
@@ -200,7 +184,7 @@ impl LauncherApp {
             query: String::new(),
             selected: None,
             opened: false,
-            queue: VecDeque::new(),
+            queue: Queue::new(jobs),
             hidden: HashSet::new(),
             self_job: Arc::default(),
             #[cfg(windows)]
@@ -318,7 +302,11 @@ impl LauncherApp {
     }
 
     fn start(&self, ctx: &egui::Context, app: &App, op: Op) {
-        let (loaded, all) = (self.loaded.clone(), self.all.clone());
+        let (loaded, all, round) = (
+            self.loaded.clone(),
+            self.all.clone(),
+            self.queue.round.clone(),
+        );
         let (jobs, db, toasts, ctx, app) = (
             self.jobs.clone(),
             self.db.clone(),
@@ -326,17 +314,9 @@ impl LauncherApp {
             ctx.clone(),
             app.clone(),
         );
-        jobs.lock().unwrap().insert(
-            app.id.clone(),
-            Job {
-                op,
-                running: true,
-                progress: None,
-                log: Vec::new(),
-                error: None,
-                in_use: false,
-            },
-        );
+        jobs.lock()
+            .unwrap()
+            .insert(app.id.clone(), Job::running(op));
         std::thread::spawn(move || {
             let report = |ev: Event| {
                 if let Some(job) = jobs.lock().unwrap().get_mut(&app.id) {
@@ -395,6 +375,13 @@ impl LauncherApp {
                 (Err(_), Op::Remove) => (format!("Could not remove {}", app.name), false),
             };
             toasts.lock().unwrap().push(Toast::new(text, ok));
+            if matches!(op, Op::Update | Op::CloseAndUpdate) {
+                let mut round = round.lock().unwrap();
+                match ok {
+                    true => round.updated += 1,
+                    false => round.failed.push(app.name.clone()),
+                }
+            }
             if let Some(job) = jobs.lock().unwrap().get_mut(&app.id) {
                 job.running = false;
                 job.progress = None;
@@ -415,14 +402,7 @@ impl LauncherApp {
     /// Download the setup program of a later Rubigo, start it and close.
     fn update_self(&self, ctx: &egui::Context, version: String, file: LauncherFile) {
         let (job, ctx) = (self.self_job.clone(), ctx.clone());
-        *job.lock().unwrap() = Some(Job {
-            op: Op::Update,
-            running: true,
-            progress: None,
-            log: Vec::new(),
-            error: None,
-            in_use: false,
-        });
+        *job.lock().unwrap() = Some(Job::running(Op::Update));
         std::thread::spawn(move || {
             let report = |ev: Event| {
                 if let (Event::Progress(p), Some(job)) = (ev, job.lock().unwrap().as_mut()) {
@@ -532,6 +512,15 @@ fn has_update(app: &App, db: &Db) -> bool {
     db.apps
         .get(&app.id)
         .is_some_and(|rec| install::update_for(app, rec).is_some())
+}
+
+/// Is there nothing left to do for `op`?
+fn done(app: &App, op: Op, db: &Db) -> bool {
+    match op {
+        Op::Install => db.apps.contains_key(&app.id),
+        Op::Update | Op::CloseAndUpdate => !has_update(app, db),
+        Op::Remove => !db.apps.contains_key(&app.id),
+    }
 }
 
 /// The family for titles and names. egui's `strong()` only changes the colour.
@@ -1069,8 +1058,13 @@ impl eframe::App for LauncherApp {
                             .on_hover_text(format!("{} still waiting", self.queue.len()))
                             .clicked()
                         {
-                            self.queue.clear();
+                            self.queue.retain(|_, _| false);
                         }
+                    }
+                    let busy = self.jobs.lock().unwrap().values().any(Job::busy);
+                    if !busy && let Some(line) = self.queue.round.lock().unwrap().line() {
+                        ui.add_space(6.0);
+                        ui.label(line);
                     }
                 } else if searching || self.view != View::Installed {
                     // What the user already has is never hidden from its own page.
@@ -1170,8 +1164,9 @@ impl eframe::App for LauncherApp {
                                             _ => outline_button(ui, &text),
                                         };
                                         if all.clicked() {
-                                            self.queue =
-                                                apps.iter().map(|a| a.id.clone()).collect();
+                                            for app in &apps {
+                                                self.queue.push(&app.id, Op::Update);
+                                            }
                                         }
                                     }
                                 });
@@ -1280,13 +1275,23 @@ impl eframe::App for LauncherApp {
 
         let action = action.or(sheet_action);
         let launch = launch.or(sheet_launch);
-        self.queue
-            .retain(|id| shown.iter().any(|a| &a.id == id && has_update(a, &db)));
-        let next_update = self
-            .queue
-            .front()
-            .and_then(|id| shown.iter().find(|a| &a.id == id))
-            .map(|a| (*a).clone());
+        // What failed may have been done since by other means: then the failure is history.
+        self.jobs.lock().unwrap().retain(|id, job| {
+            let app = shown.iter().find(|a| &a.id == id);
+            job.busy() || job.error.is_none() || !app.is_some_and(|a| done(a, job.op, &db))
+        });
+        if let Some((app, op)) = action {
+            self.queue.push(&app.id, op);
+        }
+        self.queue.retain(|id, op| {
+            shown
+                .iter()
+                .any(|a| a.id == id && (op != Op::Update || has_update(a, &db)))
+        });
+        let next = self.queue.pop().and_then(|(id, op)| {
+            let app = shown.iter().find(|a| a.id == id)?;
+            Some(((*app).clone(), op))
+        });
         let launch_result = launch.and_then(|id| {
             let rec = db.apps.get(&id)?;
             let name = shown.iter().find(|a| a.id == id).map(|a| a.name.clone());
@@ -1301,15 +1306,7 @@ impl eframe::App for LauncherApp {
         if let Some(on) = switch_notices {
             self.set_notices(&ctx, on);
         }
-        // "Update all": the next one starts when nothing else runs.
-        if action.is_none()
-            && !self.jobs.lock().unwrap().values().any(|j| j.running)
-            && let Some(app) = next_update
-        {
-            self.queue.pop_front();
-            self.start(&ctx, &app, Op::Update);
-        }
-        if let Some((app, op)) = action {
+        if let Some((app, op)) = next {
             self.start(&ctx, &app, op);
         }
         if want_reload {
@@ -1499,7 +1496,7 @@ fn rubigo_update(
                 return;
             };
             // Closing now would cut an installation in two.
-            let busy = jobs.lock().unwrap().values().any(|j| j.running);
+            let busy = jobs.lock().unwrap().values().any(Job::busy);
             let clicked = ui
                 .add_enabled_ui(!busy, |ui| accent_button(ui, "Update and restart"))
                 .inner
@@ -1768,7 +1765,7 @@ fn card(
     {
         let ui = &mut ui.new_child(foot);
         let failed = (jobs.lock().unwrap().get(&app.id))
-            .is_some_and(|job| !job.running && job.error.is_some());
+            .is_some_and(|job| !job.busy() && job.error.is_some());
         if failed {
             chip(ui, "Failed, see why", RED);
         } else if let Some(a) = &advice {
@@ -1796,7 +1793,7 @@ fn card(
             chip(ui, topic_name(catalog, t), v.weak_text_color());
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let busy = jobs.lock().unwrap().get(&app.id).is_some_and(|j| j.running);
+            let busy = jobs.lock().unwrap().get(&app.id).is_some_and(Job::busy);
             if advice.is_none() || busy {
                 action_buttons(ui, app, db, jobs, action, launch, false);
             } else if plain_button(ui, "Update").clicked() {
@@ -1899,7 +1896,7 @@ fn sheet(
         job_log(ui, app, jobs);
 
         ui.add_space(4.0);
-        let busy = jobs.lock().unwrap().get(&app.id).is_some_and(|j| j.running);
+        let busy = jobs.lock().unwrap().get(&app.id).is_some_and(Job::busy);
         let mut ask = false;
         ui.horizontal(|ui| {
             maturity_chip(ui, app.maturity.as_ref(), true);
@@ -2328,7 +2325,12 @@ fn action_buttons(
     full: bool,
 ) {
     ui.spacing_mut().item_spacing.x = 8.0;
-    if let Some(job) = jobs.lock().unwrap().get(&app.id).filter(|j| j.running) {
+    if let Some(job) = jobs.lock().unwrap().get(&app.id).filter(|j| j.busy()) {
+        if job.waiting {
+            ui.weak("Waiting…")
+                .on_hover_text("It starts when the ones before it are done");
+            return;
+        }
         match job.progress {
             Some(p) => {
                 let color = accent(ui.visuals());
