@@ -430,7 +430,7 @@ impl LauncherApp {
                 }
                 ctx.request_repaint();
             };
-            let result = selfupdate::fetch(&file, &version, &report)
+            let result = selfupdate::fetch(crate::paths::cache_dir(), &file, &version, &report)
                 .and_then(|setup| selfupdate::run_setup(&setup));
             match result {
                 Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
