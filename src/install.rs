@@ -54,17 +54,26 @@ impl Db {
     }
 
     pub fn load() -> Self {
-        std::fs::read_to_string(Self::path())
+        Self::read(&Self::path())
+    }
+
+    pub fn save(&self) -> Result<()> {
+        std::fs::create_dir_all(paths::data_dir())?;
+        self.write(&Self::path())
+    }
+
+    fn read(path: &Path) -> Self {
+        std::fs::read_to_string(path)
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default()
     }
 
-    pub fn save(&self) -> Result<()> {
-        std::fs::create_dir_all(paths::data_dir())?;
-        let tmp = Self::path().with_extension("json.tmp");
+    /// Through a file next to it, so that a write that stops halfway leaves the old list whole.
+    fn write(&self, path: &Path) -> Result<()> {
+        let tmp = path.with_extension("json.tmp");
         std::fs::write(&tmp, serde_json::to_string_pretty(self)?)?;
-        std::fs::rename(tmp, Self::path())?;
+        std::fs::rename(tmp, path)?;
         Ok(())
     }
 }
@@ -1497,6 +1506,55 @@ Connection: close
         let mut body = (&b"01234"[..]).chain(&b"56789"[..]);
         save_body(&mut body, &mut Vec::new(), 10, Some(10), &report).unwrap();
         assert_eq!(*seen.lock().unwrap(), [Some(0.5), Some(1.0)]);
+    }
+
+    fn db_with(id: &str) -> Db {
+        let rec = serde_json::json!({
+            "method": "test", "version": "1.2", "run": ["a b", "--x"], "dir": "apps/x",
+            "files": ["bin/x"],
+            "installer": {"platform": "linux", "kind": "flatpak", "ref": id}
+        });
+        let mut db = Db::default();
+        db.apps
+            .insert(id.into(), serde_json::from_value(rec).unwrap());
+        db
+    }
+
+    #[test]
+    fn the_list_of_installed_apps_is_read_back_as_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("installed.json");
+        assert!(Db::read(&file).apps.is_empty());
+        db_with("org.example.One").write(&file).unwrap();
+        // The second list replaces the first one.
+        let db = db_with("org.example.Two");
+        db.write(&file).unwrap();
+        assert_eq!(format!("{:?}", Db::read(&file)), format!("{db:?}"));
+        assert_eq!(list_files(dir.path()).unwrap(), ["installed.json"]);
+    }
+
+    #[test]
+    fn a_damaged_list_is_read_as_empty_and_left_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("installed.json");
+        db_with("org.example.One").write(&file).unwrap();
+        let whole = std::fs::read(&file).unwrap();
+        for damaged in [&whole[..whole.len() / 2], b"", b"\xff\xfe"] {
+            std::fs::write(&file, damaged).unwrap();
+            assert!(Db::read(&file).apps.is_empty());
+            assert_eq!(std::fs::read(&file).unwrap(), damaged);
+        }
+    }
+
+    #[test]
+    fn a_write_that_fails_leaves_the_old_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("installed.json");
+        db_with("org.example.One").write(&file).unwrap();
+        // The new list cannot be written next to it: a directory has its name.
+        std::fs::create_dir(dir.path().join("installed.json.tmp")).unwrap();
+        assert!(db_with("org.example.Two").write(&file).is_err());
+        assert!(Db::read(&file).apps.contains_key("org.example.One"));
     }
 
     fn zip_with(entries: &[(&str, &[u8])]) -> tempfile::TempDir {
