@@ -44,6 +44,11 @@ impl Job {
     pub fn busy(&self) -> bool {
         self.waiting || self.running
     }
+
+    /// Ended without doing what was asked.
+    pub fn failed(&self) -> bool {
+        !self.busy() && self.error.is_some()
+    }
 }
 
 /// The last thing done, or still to do, for each app.
@@ -103,6 +108,19 @@ impl Queue {
 
     pub fn is_empty(&self) -> bool {
         self.list.is_empty()
+    }
+
+    /// Can the next one start now?
+    pub fn ready(&self) -> bool {
+        !self.is_empty() && !self.jobs.lock().unwrap().values().any(|j| j.running)
+    }
+
+    /// What was done, once nothing is left to do.
+    pub fn summary(&self) -> Option<String> {
+        if self.jobs.lock().unwrap().values().any(Job::busy) {
+            return None;
+        }
+        self.round.lock().unwrap().line()
     }
 
     /// Put `op` in the queue, unless this app already has something to do.
@@ -189,6 +207,40 @@ mod tests {
         q.retain(|id, _| id == "b");
         assert!(!q.jobs.lock().unwrap().contains_key("a"));
         assert_eq!(start(&mut q).as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn a_job_waits_then_runs_then_ends() {
+        let mut job = Job::new(Op::Update, false);
+        job.error = Some("why".into());
+        assert!(job.waiting && job.busy() && !job.failed());
+        let mut job = Job::running(Op::Update);
+        job.error = Some("why".into());
+        assert!(!job.waiting && job.busy() && !job.failed());
+        job.running = false;
+        assert!(!job.busy() && job.failed());
+        job.error = None;
+        assert!(!job.failed());
+    }
+
+    #[test]
+    fn the_queue_says_when_it_can_go_on_and_when_it_is_done() {
+        let mut q = Queue::new(Jobs::default());
+        assert!(q.is_empty() && !q.ready());
+        q.push("a", Op::Update);
+        q.push("b", Op::Update);
+        assert!(!q.is_empty() && q.len() == 2 && q.ready());
+        q.round.lock().unwrap().note("A", true);
+        assert_eq!(q.summary(), None);
+        start(&mut q);
+        assert!(!q.is_empty() && !q.ready());
+        end(&q, "a");
+        assert!(q.ready());
+        start(&mut q);
+        assert_eq!(q.summary(), None);
+        end(&q, "b");
+        assert!(!q.ready());
+        assert_eq!(q.summary().as_deref(), Some("1 app updated."));
     }
 
     #[test]

@@ -406,7 +406,7 @@ impl LauncherApp {
                 }
                 ctx.request_repaint();
             };
-            let result = selfupdate::fetch(&file, &version, &report)
+            let result = selfupdate::fetch(crate::paths::cache_dir(), &file, &version, &report)
                 .and_then(|setup| selfupdate::run_setup(&setup));
             match result {
                 Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
@@ -518,6 +518,14 @@ fn done(app: &App, op: Op, db: &Db) -> bool {
         Op::Update | Op::CloseAndUpdate => !has_update(app, db),
         Op::Remove => !db.apps.contains_key(&app.id),
     }
+}
+
+/// A failure is forgotten once there is nothing left to do for its app.
+fn forget_done(jobs: &mut HashMap<String, Job>, apps: &[&App], db: &Db) {
+    jobs.retain(|id, job| {
+        let app = apps.iter().find(|a| &a.id == id);
+        !job.failed() || !app.is_some_and(|a| done(a, job.op, db))
+    });
 }
 
 /// The family for titles and names. egui's `strong()` only changes the colour.
@@ -1077,8 +1085,7 @@ impl eframe::App for LauncherApp {
                             self.queue.retain(|_, _| false);
                         }
                     }
-                    let busy = self.jobs.lock().unwrap().values().any(Job::busy);
-                    if !busy && let Some(line) = self.queue.round.lock().unwrap().line() {
+                    if let Some(line) = self.queue.summary() {
                         ui.add_space(6.0);
                         ui.label(line);
                     }
@@ -1292,14 +1299,11 @@ impl eframe::App for LauncherApp {
         let action = action.or(sheet_action);
         let launch = launch.or(sheet_launch);
         // What failed may have been done since by other means: then the failure is history.
-        self.jobs.lock().unwrap().retain(|id, job| {
-            let app = shown.iter().find(|a| &a.id == id);
-            job.busy() || job.error.is_none() || !app.is_some_and(|a| done(a, job.op, &db))
-        });
+        forget_done(&mut self.jobs.lock().unwrap(), &shown, &db);
         if let Some((app, op)) = action {
             self.queue.push(&app.id, op);
         }
-        if !self.queue.is_empty() && !self.jobs.lock().unwrap().values().any(|j| j.running) {
+        if self.queue.ready() {
             // `logic` starts the first one. The end of each one asks for the next.
             ctx.request_repaint();
         }
@@ -1772,8 +1776,7 @@ fn card(
         .layout(Layout::left_to_right(Align::Center));
     {
         let ui = &mut ui.new_child(foot);
-        let failed = (jobs.lock().unwrap().get(&app.id))
-            .is_some_and(|job| !job.busy() && job.error.is_some());
+        let failed = (jobs.lock().unwrap().get(&app.id)).is_some_and(Job::failed);
         if failed {
             chip(ui, "Failed, see why", RED);
         } else if let Some(a) = &advice {
@@ -2430,8 +2433,9 @@ fn link_allowed(url: &str) -> bool {
 mod tests {
     use super::*;
 
-    #[test]
-    fn the_queue_leaves_out_what_was_updated_since() {
+    /// Two apps at version 2.0 in the catalog. On this computer: the first at 2.0, the second at
+    /// 1.0.
+    fn two_apps() -> ([App; 2], Db) {
         let platform = Platform::current().unwrap();
         let app = |id: &str| -> App {
             serde_json::from_value(serde_json::json!({
@@ -2451,6 +2455,46 @@ mod tests {
             db.apps
                 .insert(app.id.clone(), serde_json::from_value(rec).unwrap());
         }
+        (apps, db)
+    }
+
+    #[test]
+    fn done_means_nothing_left_to_do() {
+        let ([a, b], db) = two_apps();
+        let none = Db::default();
+        assert!(done(&a, Op::Install, &db) && !done(&a, Op::Install, &none));
+        assert!(!done(&a, Op::Remove, &db) && done(&a, Op::Remove, &none));
+        for op in [Op::Update, Op::CloseAndUpdate] {
+            assert!(done(&a, op, &db) && !done(&b, op, &db));
+        }
+    }
+
+    #[test]
+    fn a_failure_is_forgotten_only_once_the_app_is_done() {
+        let ([a, b], db) = two_apps();
+        let job = |running, error: Option<&str>| {
+            let mut job = Job::running(Op::Update);
+            job.running = running;
+            job.error = error.map(str::to_owned);
+            job
+        };
+        let left = |make: &dyn Fn() -> Job| {
+            let ids = ["a", "b", "gone"];
+            let mut jobs: HashMap<_, _> = ids.map(|id| (id.to_owned(), make())).into();
+            forget_done(&mut jobs, &[&a, &b], &db);
+            let mut left: Vec<_> = jobs.into_keys().collect();
+            left.sort();
+            left
+        };
+        assert_eq!(left(&|| job(false, Some("why"))), ["b", "gone"]);
+        // The log of what runs, or of what worked, stays.
+        assert_eq!(left(&|| job(true, None)), ["a", "b", "gone"]);
+        assert_eq!(left(&|| job(false, None)), ["a", "b", "gone"]);
+    }
+
+    #[test]
+    fn the_queue_leaves_out_what_was_updated_since() {
+        let (apps, db) = two_apps();
         let jobs = Jobs::default();
         let mut queue = Queue::new(jobs.clone());
         queue.push("a", Op::Update);
@@ -2480,6 +2524,27 @@ mod tests {
     }
 
     #[test]
+    fn no_flaw_found_is_only_said_where_the_catalog_looked() {
+        let line = |code: &str, certified: bool, flaws: serde_json::Value| {
+            let mut app = serde_json::json!({
+                "id": "a", "name": "A", "summary": "", "license": "MIT", "homepage": "",
+                "topics": [], "installers": [], "source_code": code, "flaws": flaws
+            });
+            if certified {
+                app["certified"] = serde_json::json!({"level": "pinned", "date": "2026-12-29"});
+            }
+            flaws_line(&serde_json::from_value(app).unwrap())
+        };
+        let (github, none) = ("https://github.com/a/a", serde_json::json!([]));
+        assert!(line(github, true, none.clone()).is_some());
+        assert_eq!(line(github, false, none.clone()), None);
+        assert_eq!(line("https://gitlab.com/a/a", true, none), None);
+        let flaw = serde_json::json!([{"id": "CVE-2026-1", "severity": "high",
+            "date": "2026-10-27", "url": "https://github.com/a/b", "versions": ["1.0"]}]);
+        assert_eq!(line(github, true, flaw), None);
+    }
+
+    #[test]
     fn flaws_title_counts_the_serious_ones_first() {
         let flaw = |severity: &str, versions: &[&str]| Flaw {
             id: "CVE-2026-1".into(),
@@ -2497,6 +2562,25 @@ mod tests {
             flaws_title(&[flaw("medium", &["1.0", "1.1"]), flaw("low", &["1.1"])]),
             "2 security flaws known in version 1.0, 1.1"
         );
+    }
+
+    /// An id that is not one stops the removal before anything is deleted.
+    #[test]
+    fn a_removal_that_fails_is_not_announced() {
+        let app: App = serde_json::from_value(serde_json::json!({
+            "id": "..", "name": "A", "summary": "", "license": "MIT", "homepage": "",
+            "source_code": "", "topics": [], "installers": []
+        }))
+        .unwrap();
+        let rec: install::Installed = serde_json::from_value(serde_json::json!({
+            "method": "test",
+            "installer": {"platform": "linux", "kind": "download", "format": "archive"}
+        }))
+        .unwrap();
+        assert!(try_remove(&app, &rec, &|_| {}).is_err());
+        assert!(try_install(&app, &|_| {}).is_err());
+        assert!(try_update(&app, None, &|_| {}).is_err());
+        assert!(try_update(&app, Some(rec), &|_| {}).is_err());
     }
 
     #[test]

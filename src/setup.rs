@@ -152,18 +152,24 @@ fn silent_args(setup: &[u8]) -> Option<&'static str> {
     }
 }
 
+/// The start of a setup program. The mark of its maker is there, in the small program that comes
+/// before what it installs.
+#[cfg(any(windows, test))]
+fn head_of(setup: &Path) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let mut head = Vec::new();
+    std::fs::File::open(setup)?
+        .take(8 << 20)
+        .read_to_end(&mut head)?;
+    Ok(head)
+}
+
 /// Runs a setup program and waits for its end: the next one must not open over it. An update
 /// keeps the choices of the first installation, so its wizard is skipped when possible.
 /// False when Windows does not tell which program to wait for.
 #[cfg(windows)]
 pub fn run_exe(setup: &Path, update: bool, report: Report) -> Result<bool> {
-    use std::io::Read;
-    let mut head = Vec::new();
-    // The mark is in the small program at the start of the file, before what it installs.
-    std::fs::File::open(setup)?
-        .take(8 << 20)
-        .read_to_end(&mut head)?;
-    let args = silent_args(&head).filter(|_| update);
+    let args = silent_args(&head_of(setup)?).filter(|_| update);
     report(Event::Log(
         match args {
             Some(_) => "Installing; Windows may ask for your permission",
@@ -321,6 +327,38 @@ mod tests {
         assert_eq!(silent_args(b"MZ..Nullsoft.NSIS.exehead.."), Some("/S"));
         assert!(silent_args(b"MZ..JR.Inno.Setup..").is_some_and(|a| a.starts_with("/SILENT")));
         assert_eq!(silent_args(b"MZ another setup"), None);
+    }
+
+    #[test]
+    fn the_mark_of_the_maker_is_looked_for_at_the_start_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("setup.exe");
+        let mark = b"JR.Inno.Setup";
+        for (at, found) in [(300 << 10, true), (9 << 20, false)] {
+            let mut setup = vec![0; at];
+            setup.extend(mark);
+            std::fs::write(&file, &setup).unwrap();
+            let args = silent_args(&head_of(&file).unwrap());
+            assert_eq!(args.is_some(), found, "{at}");
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_windows_package_is_refused_elsewhere() {
+        assert!(install_msi(Path::new("a.msi"), false, &|_| {}).is_err());
+    }
+
+    /// Two small programs of Windows, that end at once.
+    #[cfg(windows)]
+    #[test]
+    fn a_setup_counts_only_when_it_ends_well() {
+        let run = |name| run_exe(&Path::new(r"C:\Windows\System32").join(name), true, &|_| {});
+        assert!(run("hostname.exe").unwrap());
+        // Without arguments, it answers 2.
+        let e = run("findstr.exe").unwrap_err();
+        assert!(e.is::<Stopped>());
+        assert!(e.to_string().contains("(code 2)"), "{e}");
     }
 
     #[cfg(windows)]
