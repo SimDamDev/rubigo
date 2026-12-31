@@ -225,8 +225,7 @@ fn programs() -> Vec<Program> {
                 let Some(name) = text("DisplayName") else {
                     continue;
                 };
-                let link = words(&name).concat();
-                let link = links.iter().find(|(l, _)| *l == link);
+                let link = link_of(&name, &links);
                 out.push(Program {
                     name,
                     version: text("DisplayVersion"),
@@ -234,7 +233,7 @@ fn programs() -> Vec<Program> {
                     exe: text("DisplayIcon")
                         .and_then(|i| exe_of(&i))
                         .filter(|p| std::path::Path::new(p).is_file())
-                        .or_else(|| link.map(|(_, path)| path.clone())),
+                        .or(link),
                     everyone,
                 });
             }
@@ -243,37 +242,48 @@ fn programs() -> Vec<Program> {
     out
 }
 
+/// The shortcut of a program, from the name that Windows lists.
+#[cfg(any(windows, test))]
+fn link_of(name: &str, links: &[(String, String)]) -> Option<String> {
+    let name = words(name).concat();
+    let (_, path) = links.iter().find(|(link, _)| *link == name)?;
+    Some(path.clone())
+}
+
 /// The shortcuts of the Start menu: the plain name and the file of each.
 #[cfg(windows)]
 fn shortcuts() -> Vec<(String, String)> {
-    fn walk(dir: &std::path::Path, depth: u8, out: &mut Vec<(String, String)>) {
-        for path in std::fs::read_dir(dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.path())
-        {
-            if path.is_dir() {
-                if depth > 0 {
-                    walk(&path, depth - 1, out);
-                }
-            } else if path
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
-                && let (Some(name), Some(file)) = (path.file_stem(), path.to_str())
-            {
-                out.push((plain(&name.to_string_lossy()), file.to_owned()));
-            }
-        }
-    }
     let mut out = Vec::new();
     for root in ["APPDATA", "ProgramData"] {
         if let Some(root) = std::env::var_os(root) {
             let menu = std::path::Path::new(&root).join(r"Microsoft\Windows\Start Menu\Programs");
-            walk(&menu, 2, &mut out);
+            shortcuts_in(&menu, 2, &mut out);
         }
     }
     out
+}
+
+/// The shortcuts in `dir` and in the folders under it, `depth` levels down.
+#[cfg(any(windows, test))]
+fn shortcuts_in(dir: &std::path::Path, depth: u8, out: &mut Vec<(String, String)>) {
+    for path in std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+    {
+        if path.is_dir() {
+            if depth > 0 {
+                shortcuts_in(&path, depth - 1, out);
+            }
+        } else if path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+            && let (Some(name), Some(file)) = (path.file_stem(), path.to_str())
+        {
+            out.push((plain(&name.to_string_lossy()), file.to_owned()));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -303,6 +313,45 @@ mod tests {
         assert_eq!(open(Some(r"C:\a\b.exe")), [r"C:\a\b.exe"]);
         assert_eq!(open(Some(r"C:\a\B.lnk")), ["explorer.exe", r"C:\a\B.lnk"]);
         assert!(open(None).is_empty());
+    }
+
+    #[test]
+    fn shortcuts_are_found_two_folders_down_and_no_deeper() {
+        let dir = tempfile::tempdir().unwrap();
+        let deep = dir.path().join("1").join("2").join("3");
+        std::fs::create_dir_all(&deep).unwrap();
+        for (dir, name) in deep.ancestors().zip(["Three", "Two 2.0", "One", "Zero"]) {
+            std::fs::write(dir.join(format!("{name}.lnk")), "").unwrap();
+            std::fs::write(dir.join(format!("{name}.url")), "").unwrap();
+        }
+        let mut found = Vec::new();
+        shortcuts_in(dir.path(), 2, &mut found);
+        found.sort();
+        let names: Vec<_> = found.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["one", "two20", "zero"]);
+        assert!(found[0].1.ends_with("One.lnk"));
+        assert_eq!(link_of("One 1.5 (x64)", &found), Some(found[0].1.clone()));
+        assert_eq!(link_of("Other", &found), None);
+    }
+
+    /// Only reads the lists of this computer. A Windows without any program or shortcut does not
+    /// exist.
+    #[cfg(windows)]
+    #[test]
+    fn windows_gives_its_programs_and_its_shortcuts() {
+        let links = shortcuts();
+        assert!(!links.is_empty());
+        assert!(
+            links
+                .iter()
+                .all(|(_, f)| f.to_lowercase().ends_with(".lnk"))
+        );
+        let list = programs();
+        assert!(list.iter().all(|p| !p.name.is_empty()));
+        let mut shared = list.iter().map(|p| words(&p.name).concat());
+        let shared = shared.find(|n| all_for_everyone(n, "", &list));
+        assert!(for_everyone(&shared.unwrap(), ""));
+        assert!(!for_everyone("no program has this name", ""));
     }
 
     #[test]

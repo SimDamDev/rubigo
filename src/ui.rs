@@ -520,6 +520,14 @@ fn done(app: &App, op: Op, db: &Db) -> bool {
     }
 }
 
+/// A failure is forgotten once there is nothing left to do for its app.
+fn forget_done(jobs: &mut HashMap<String, Job>, apps: &[&App], db: &Db) {
+    jobs.retain(|id, job| {
+        let app = apps.iter().find(|a| &a.id == id);
+        !job.failed() || !app.is_some_and(|a| done(a, job.op, db))
+    });
+}
+
 /// The family for titles and names. egui's `strong()` only changes the colour.
 fn semibold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("semibold".into()))
@@ -1077,8 +1085,7 @@ impl eframe::App for LauncherApp {
                             self.queue.retain(|_, _| false);
                         }
                     }
-                    let busy = self.jobs.lock().unwrap().values().any(Job::busy);
-                    if !busy && let Some(line) = self.queue.round.lock().unwrap().line() {
+                    if let Some(line) = self.queue.summary() {
                         ui.add_space(6.0);
                         ui.label(line);
                     }
@@ -1292,14 +1299,11 @@ impl eframe::App for LauncherApp {
         let action = action.or(sheet_action);
         let launch = launch.or(sheet_launch);
         // What failed may have been done since by other means: then the failure is history.
-        self.jobs.lock().unwrap().retain(|id, job| {
-            let app = shown.iter().find(|a| &a.id == id);
-            job.busy() || job.error.is_none() || !app.is_some_and(|a| done(a, job.op, &db))
-        });
+        forget_done(&mut self.jobs.lock().unwrap(), &shown, &db);
         if let Some((app, op)) = action {
             self.queue.push(&app.id, op);
         }
-        if !self.queue.is_empty() && !self.jobs.lock().unwrap().values().any(|j| j.running) {
+        if self.queue.ready() {
             // `logic` starts the first one. The end of each one asks for the next.
             ctx.request_repaint();
         }
@@ -1772,8 +1776,7 @@ fn card(
         .layout(Layout::left_to_right(Align::Center));
     {
         let ui = &mut ui.new_child(foot);
-        let failed = (jobs.lock().unwrap().get(&app.id))
-            .is_some_and(|job| !job.busy() && job.error.is_some());
+        let failed = (jobs.lock().unwrap().get(&app.id)).is_some_and(Job::failed);
         if failed {
             chip(ui, "Failed, see why", RED);
         } else if let Some(a) = &advice {
@@ -2430,8 +2433,9 @@ fn link_allowed(url: &str) -> bool {
 mod tests {
     use super::*;
 
-    #[test]
-    fn the_queue_leaves_out_what_was_updated_since() {
+    /// Two apps at version 2.0 in the catalog. On this computer: the first at 2.0, the second at
+    /// 1.0.
+    fn two_apps() -> ([App; 2], Db) {
         let platform = Platform::current().unwrap();
         let app = |id: &str| -> App {
             serde_json::from_value(serde_json::json!({
@@ -2451,6 +2455,46 @@ mod tests {
             db.apps
                 .insert(app.id.clone(), serde_json::from_value(rec).unwrap());
         }
+        (apps, db)
+    }
+
+    #[test]
+    fn done_means_nothing_left_to_do() {
+        let ([a, b], db) = two_apps();
+        let none = Db::default();
+        assert!(done(&a, Op::Install, &db) && !done(&a, Op::Install, &none));
+        assert!(!done(&a, Op::Remove, &db) && done(&a, Op::Remove, &none));
+        for op in [Op::Update, Op::CloseAndUpdate] {
+            assert!(done(&a, op, &db) && !done(&b, op, &db));
+        }
+    }
+
+    #[test]
+    fn a_failure_is_forgotten_only_once_the_app_is_done() {
+        let ([a, b], db) = two_apps();
+        let job = |running, error: Option<&str>| {
+            let mut job = Job::running(Op::Update);
+            job.running = running;
+            job.error = error.map(str::to_owned);
+            job
+        };
+        let left = |make: &dyn Fn() -> Job| {
+            let ids = ["a", "b", "gone"];
+            let mut jobs: HashMap<_, _> = ids.map(|id| (id.to_owned(), make())).into();
+            forget_done(&mut jobs, &[&a, &b], &db);
+            let mut left: Vec<_> = jobs.into_keys().collect();
+            left.sort();
+            left
+        };
+        assert_eq!(left(&|| job(false, Some("why"))), ["b", "gone"]);
+        // The log of what runs, or of what worked, stays.
+        assert_eq!(left(&|| job(true, None)), ["a", "b", "gone"]);
+        assert_eq!(left(&|| job(false, None)), ["a", "b", "gone"]);
+    }
+
+    #[test]
+    fn the_queue_leaves_out_what_was_updated_since() {
+        let (apps, db) = two_apps();
         let jobs = Jobs::default();
         let mut queue = Queue::new(jobs.clone());
         queue.push("a", Op::Update);

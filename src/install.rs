@@ -842,6 +842,11 @@ fn download(res: &Resolved, dest: &Path, report: Report) -> Result<()> {
     Ok(())
 }
 
+/// A `.msi`, on Windows: nothing else can install it.
+fn is_windows_package(file_name: &str) -> bool {
+    cfg!(windows) && file_name.to_lowercase().ends_with(".msi")
+}
+
 fn install_download(
     app: &App,
     dl: &Download,
@@ -871,7 +876,7 @@ fn install_download(
             rec.dir = Some(app_path);
             return Ok(());
         }
-        if cfg!(windows) && res.file_name.to_lowercase().ends_with(".msi") {
+        if is_windows_package(&res.file_name) {
             let everyone = found::for_everyone(&app.name, &app.developer);
             setup::install_msi(&file, everyone, report)?;
             let _ = std::fs::remove_file(&file);
@@ -1211,6 +1216,31 @@ mod tests {
         };
         assert_eq!(tries(|| anyhow!("no such file")), 2);
         assert_eq!(tries(|| setup::Stopped("cancelled".into()).into()), 1);
+    }
+
+    #[test]
+    fn only_a_msi_is_a_windows_package() {
+        assert_eq!(is_windows_package("App-1.0.MSI"), cfg!(windows));
+        assert!(!is_windows_package("App-1.0.exe"));
+    }
+
+    #[test]
+    fn a_command_that_fails_is_an_error_with_its_words() {
+        let sh = |script: &'static str| match cfg!(windows) {
+            true => ["cmd", "/c", script],
+            false => ["sh", "-c", script],
+        };
+        let lines = Mutex::new(Vec::new());
+        let report = |ev: Event| {
+            if let Event::Log(line) = ev {
+                lines.lock().unwrap().push(line);
+            }
+        };
+        assert!(run_cmd(&sh("exit 0"), &report).is_ok());
+        assert!(run_cmd(&sh("exit 3"), &report).is_err());
+        let status = run_status(&sh("echo why&& exit 3"), &report).unwrap();
+        assert_eq!(status.code(), Some(3));
+        assert!(lines.lock().unwrap().iter().any(|l| l == "why"));
     }
 
     #[cfg(windows)]
