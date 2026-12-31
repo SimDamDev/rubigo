@@ -9,8 +9,8 @@ permissions:
 env:
   CARGO_TERM_COLOR: never
   CARGO_PROFILE_DEV_DEBUG: 0
-  BASE: 5378ea2
-  HEAD: 2fdc7f94afa95a36d10ff3a39782ae74d29c9f57
+  BASE: cb387f6
+  HEAD: 866573c19701302231f6321a9c4bfd147ae3b924
 jobs:
   mutants:
     name: ${{ matrix.os }} ${{ matrix.shard }}
@@ -19,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04]
+        os: [windows-latest, ubuntu-24.04]
         shard: [0, 1, 2, 3]
     defaults:
       run:
