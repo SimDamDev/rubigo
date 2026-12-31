@@ -49,6 +49,18 @@ pub fn close_app(dir: &Path) -> Result<()> {
     }
 }
 
+/// Does this program run? `exe` is its full path.
+#[cfg(windows)]
+pub fn is_open(exe: &str) -> bool {
+    let dir = Path::new(exe).parent().map(|d| d.display().to_string());
+    dir.is_some_and(|dir| {
+        running(&dir)
+            .into_iter()
+            .filter_map(program)
+            .any(|p| p.to_lowercase() == exe.to_lowercase())
+    })
+}
+
 #[cfg(not(windows))]
 pub fn close_app(_dir: &Path) -> Result<()> {
     Ok(())
@@ -190,7 +202,11 @@ mod tests {
                 .unwrap()
         };
         let (mut mine, mut other) = (start(a.path()), start(b.path()));
+        let exe = |dir: &Path| dir.join("PING.exe").display().to_string();
+        assert!(is_open(&exe(a.path())));
         close_app(a.path()).unwrap();
+        assert!(!is_open(&exe(a.path())));
+        assert!(is_open(&exe(b.path())));
         assert!(mine.try_wait().unwrap().is_some());
         assert!(other.try_wait().unwrap().is_none());
         other.kill().unwrap();

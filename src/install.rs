@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::catalog::{App, Download, DownloadFormat, Installer, InstallerKind};
-use crate::paths;
+use crate::{found, paths, setup};
 
 pub enum Event {
     Log(String),
@@ -279,6 +279,28 @@ pub fn newer(new: &str, old: &str) -> bool {
     }
 }
 
+/// Try the installers in order until one succeeds, or until the user says no.
+pub fn first_that_works(
+    installers: &[&Installer],
+    report: Report,
+    mut run: impl FnMut(&Installer) -> Result<Installed>,
+) -> Result<Installed> {
+    let mut last = anyhow!("no installer for this platform");
+    for inst in installers {
+        match run(inst) {
+            Ok(rec) => return Ok(rec),
+            Err(e) => {
+                report(Event::Log(format!("Failed: {e:#}")));
+                if e.is::<setup::Stopped>() {
+                    return Err(e);
+                }
+                last = e;
+            }
+        }
+    }
+    Err(last)
+}
+
 /// Install `app`. `previous` is the record of the installed version, for an update.
 pub fn install(
     app: &App,
@@ -333,20 +355,22 @@ pub fn install(
             rec.run = vec!["flatpak".into(), "run".into(), flatpak_ref.clone()];
         }
         InstallerKind::Winget { package } => {
-            run_cmd(
-                &[
-                    "winget",
-                    "install",
-                    "--id",
-                    package,
-                    "--exact",
-                    "--silent",
-                    "--accept-package-agreements",
-                    "--accept-source-agreements",
-                    "--disable-interactivity",
-                ],
-                report,
-            )?;
+            let argv = [
+                "winget",
+                "install",
+                "--id",
+                package,
+                "--exact",
+                "--silent",
+                "--accept-package-agreements",
+                "--accept-source-agreements",
+                "--disable-interactivity",
+            ];
+            let pause = Duration::from_secs(10);
+            let code = setup::when_free(setup::WINGET_BUSY, pause, report, || {
+                Ok(run_status(&argv, report)?.code())
+            })?;
+            setup::winget_result(code)?;
             forget_offer(package);
         }
         InstallerKind::Homebrew { package, cask } => {
@@ -609,6 +633,14 @@ pub fn launch(rec: &Installed) -> Result<()> {
 
 /// Run a command to completion, streaming its output lines to `report`.
 fn run_cmd(argv: &[&str], report: Report) -> Result<()> {
+    let status = run_status(argv, report)?;
+    if !status.success() {
+        bail!("{} failed ({status})", argv[0]);
+    }
+    Ok(())
+}
+
+fn run_status(argv: &[&str], report: Report) -> Result<ExitStatus> {
     report(Event::Log(format!("$ {}", argv.join(" "))));
     report(Event::Progress(None));
     let mut cmd = Command::new(argv[0]);
@@ -626,11 +658,7 @@ fn run_cmd(argv: &[&str], report: Report) -> Result<()> {
         s.spawn(|| stream_lines(stderr, report));
         stream_lines(stdout, report);
     });
-    let status = child.wait()?;
-    if !status.success() {
-        bail!("{} failed ({status})", argv[0]);
-    }
-    Ok(())
+    Ok(child.wait()?)
 }
 
 fn stream_lines(r: impl Read, report: Report) {
@@ -814,6 +842,11 @@ fn download(res: &Resolved, dest: &Path, report: Report) -> Result<()> {
     Ok(())
 }
 
+/// A `.msi`, on Windows: nothing else can install it.
+fn is_windows_package(file_name: &str) -> bool {
+    cfg!(windows) && file_name.to_lowercase().ends_with(".msi")
+}
+
 fn install_download(
     app: &App,
     dl: &Download,
@@ -826,6 +859,12 @@ fn install_download(
     let file_name = safe_file_name(&res.file_name)?;
 
     if dl.format == DownloadFormat::Installer {
+        // Without its wizard, a setup program can close the app without asking: unsaved work
+        // would be lost.
+        #[cfg(windows)]
+        if previous.is_some_and(|p| p.run.first().is_some_and(|exe| crate::close::is_open(exe))) {
+            bail!("the app is open: close it, then update it again");
+        }
         let dir = paths::cache_dir().join("downloads");
         std::fs::create_dir_all(&dir)?;
         let file = dir.join(file_name);
@@ -837,9 +876,17 @@ fn install_download(
             rec.dir = Some(app_path);
             return Ok(());
         }
-        if cfg!(windows) && res.file_name.to_lowercase().ends_with(".msi") {
-            install_msi(&file, report)?;
+        if is_windows_package(&res.file_name) {
+            let everyone = found::for_everyone(&app.name, &app.developer);
+            setup::install_msi(&file, everyone, report)?;
             let _ = std::fs::remove_file(&file);
+            return Ok(());
+        }
+        #[cfg(windows)]
+        if res.file_name.to_lowercase().ends_with(".exe") {
+            if setup::run_exe(&file, previous.is_some(), report)? {
+                let _ = std::fs::remove_file(&file);
+            }
             return Ok(());
         }
         report(Event::Log(
@@ -974,33 +1021,6 @@ fn list_files(root: &Path) -> Result<Vec<String>> {
     walk(root, "", &mut out)?;
     out.sort();
     Ok(out)
-}
-
-/// Installs a Windows package without its wizard: Windows shows a progress bar, and asks for
-/// permission when the package needs it. Returns once the package is installed.
-fn install_msi(msi: &Path, report: Report) -> Result<()> {
-    report(Event::Log(
-        "Installing; Windows may ask for your permission".into(),
-    ));
-    report(Event::Progress(None));
-    let status = Command::new("msiexec")
-        .arg("/i")
-        .arg(msi)
-        .args(["/passive", "/norestart"])
-        .status()
-        .context("starting msiexec")?;
-    msi_result(status.code())
-}
-
-/// 1641 and 3010 mean installed, with a restart of Windows still to do.
-fn msi_result(code: Option<i32>) -> Result<()> {
-    match code {
-        Some(0 | 1641 | 3010) => Ok(()),
-        Some(1602) => bail!("the installation was cancelled; nothing was changed"),
-        Some(1618) => bail!("Windows is busy with another installation; try again after it"),
-        Some(code) => bail!("Windows could not install the package (msiexec error {code})"),
-        None => bail!("the installation was interrupted"),
-    }
 }
 
 /// macOS: mount a DMG, copy the .app it contains to ~/Applications (no admin rights needed) and
@@ -1177,23 +1197,68 @@ mod tests {
     const SHA: &str = "84d89877f0d4041efb6bf91a16f0248f2fd573e6af05c19f96bedb9f882f7882";
 
     #[test]
-    fn msi_counts_as_installed_only_when_windows_says_so() {
-        for ok in [0, 1641, 3010] {
-            assert!(msi_result(Some(ok)).is_ok(), "{ok}");
-        }
-        for ko in [Some(1602), Some(1603), Some(1618), Some(1620), None] {
-            assert!(msi_result(ko).is_err(), "{ko:?}");
-        }
+    fn the_next_installer_starts_after_a_failure_but_not_after_a_no() {
+        let app: App = serde_json::from_str(
+            r#"{"id":"a","name":"A","summary":"","license":"MIT","homepage":"","source_code":"",
+                "topics":[],"installers":[{"platform":"windows","kind":"winget","package":"a"},
+                {"platform":"windows","kind":"winget","package":"b"}]}"#,
+        )
+        .unwrap();
+        let all: Vec<_> = app.installers.iter().collect();
+        let tries = |error: fn() -> anyhow::Error| {
+            let mut n = 0;
+            let result = first_that_works(&all, &|_| {}, |_| {
+                n += 1;
+                Err(error())
+            });
+            assert!(result.is_err());
+            n
+        };
+        assert_eq!(tries(|| anyhow!("no such file")), 2);
+        assert_eq!(tries(|| setup::Stopped("cancelled".into()).into()), 1);
+    }
+
+    #[test]
+    fn only_a_msi_is_a_windows_package() {
+        assert_eq!(is_windows_package("App-1.0.MSI"), cfg!(windows));
+        assert!(!is_windows_package("App-1.0.exe"));
+    }
+
+    #[test]
+    fn a_command_that_fails_is_an_error_with_its_words() {
+        let sh = |script: &'static str| match cfg!(windows) {
+            true => ["cmd", "/c", script],
+            false => ["sh", "-c", script],
+        };
+        let lines = Mutex::new(Vec::new());
+        let report = |ev: Event| {
+            if let Event::Log(line) = ev {
+                lines.lock().unwrap().push(line);
+            }
+        };
+        assert!(run_cmd(&sh("exit 0"), &report).is_ok());
+        assert!(run_cmd(&sh("exit 3"), &report).is_err());
+        let status = run_status(&sh("echo why&& exit 3"), &report).unwrap();
+        assert_eq!(status.code(), Some(3));
+        assert!(lines.lock().unwrap().iter().any(|l| l == "why"));
     }
 
     #[cfg(windows)]
     #[test]
-    fn a_broken_msi_is_an_error() {
-        let dir = tempfile::tempdir().unwrap();
-        let msi = dir.path().join("a b.msi");
-        std::fs::write(&msi, b"not a package").unwrap();
-        let e = install_msi(&msi, &|_| {}).unwrap_err().to_string();
-        assert!(e.contains("1620"), "{e}");
+    fn a_setup_does_not_start_over_an_open_app() {
+        let app: App = serde_json::from_str(
+            r#"{"id":"a.b.C","name":"A","summary":"","license":"MIT","homepage":"","source_code":"",
+                "topics":[],"installers":[{"platform":"windows","kind":"download",
+                "format":"installer","url":"https://127.0.0.1:9/a.exe","version":"2.0",
+                "sha256":"00"}]}"#,
+        )
+        .unwrap();
+        let inst = &app.installers[0];
+        let mut old = installed(inst.kind.clone(), Some("1.0"));
+        // This test is a program that runs.
+        old.run = vec![std::env::current_exe().unwrap().display().to_string()];
+        let e = install(&app, inst, Some(&old), &|_| {}).unwrap_err();
+        assert!(e.to_string().contains("the app is open"), "{e:#}");
     }
 
     #[test]

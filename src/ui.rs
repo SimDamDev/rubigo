@@ -1,6 +1,6 @@
 //! egui front end.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -17,6 +17,7 @@ use crate::close;
 use crate::found;
 use crate::install::{self, Db, Event};
 use crate::notify::{self, Kind};
+use crate::queue::{Job, Jobs, Op, Queue};
 use crate::selfupdate;
 
 const ACCENT: Color32 = Color32::from_rgb(124, 92, 255);
@@ -86,25 +87,6 @@ fn round_card() -> u8 {
     if mac() { 12 } else { 8 }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Op {
-    Install,
-    Update,
-    /// The app runs: close it, update it, open it again.
-    CloseAndUpdate,
-    Remove,
-}
-
-struct Job {
-    op: Op,
-    running: bool,
-    progress: Option<f32>,
-    log: Vec<String>,
-    error: Option<String>,
-    /// The update failed because the app runs.
-    in_use: bool,
-}
-
 struct Toast {
     text: String,
     ok: bool,
@@ -156,15 +138,16 @@ pub struct LauncherApp {
     /// The version of Rubigo the user was already told about.
     announced: Arc<Mutex<Option<String>>>,
     focused: bool,
-    jobs: Arc<Mutex<HashMap<String, Job>>>,
+    jobs: Jobs,
     toasts: Arc<Mutex<Vec<Toast>>>,
     view: View,
     query: String,
     selected: Option<String>,
     /// The page of the selected app was opened just now: bring it into view.
     opened: bool,
-    /// What "Update all" still has to do. One at a time: Windows refuses two setups at once.
-    queue: VecDeque<String>,
+    /// What is still to do, whatever button asked for it. One at a time: Windows refuses two
+    /// setups at once.
+    queue: Queue,
     /// The maturities the user chose to hide.
     hidden: HashSet<String>,
     /// The update of Rubigo itself, once started.
@@ -182,6 +165,7 @@ impl LauncherApp {
         egui_extras::install_image_loaders(&cc.egui_ctx);
         setup_fonts(&cc.egui_ctx);
         setup_style(&cc.egui_ctx);
+        let jobs = Jobs::default();
         let app = Self {
             source,
             loaded: Arc::new(Mutex::new(Loaded::Loading)),
@@ -190,7 +174,7 @@ impl LauncherApp {
             checked: Arc::new(Mutex::new((Instant::now(), false))),
             announced: Arc::default(),
             focused: true,
-            jobs: Arc::default(),
+            jobs: jobs.clone(),
             toasts: Arc::default(),
             view: if updates {
                 View::Updates
@@ -200,7 +184,7 @@ impl LauncherApp {
             query: String::new(),
             selected: None,
             opened: false,
-            queue: VecDeque::new(),
+            queue: Queue::new(jobs),
             hidden: HashSet::new(),
             self_job: Arc::default(),
             #[cfg(windows)]
@@ -318,7 +302,11 @@ impl LauncherApp {
     }
 
     fn start(&self, ctx: &egui::Context, app: &App, op: Op) {
-        let (loaded, all) = (self.loaded.clone(), self.all.clone());
+        let (loaded, all, round) = (
+            self.loaded.clone(),
+            self.all.clone(),
+            self.queue.round.clone(),
+        );
         let (jobs, db, toasts, ctx, app) = (
             self.jobs.clone(),
             self.db.clone(),
@@ -326,17 +314,9 @@ impl LauncherApp {
             ctx.clone(),
             app.clone(),
         );
-        jobs.lock().unwrap().insert(
-            app.id.clone(),
-            Job {
-                op,
-                running: true,
-                progress: None,
-                log: Vec::new(),
-                error: None,
-                in_use: false,
-            },
-        );
+        jobs.lock()
+            .unwrap()
+            .insert(app.id.clone(), Job::running(op));
         std::thread::spawn(move || {
             let report = |ev: Event| {
                 if let Some(job) = jobs.lock().unwrap().get_mut(&app.id) {
@@ -395,6 +375,9 @@ impl LauncherApp {
                 (Err(_), Op::Remove) => (format!("Could not remove {}", app.name), false),
             };
             toasts.lock().unwrap().push(Toast::new(text, ok));
+            if matches!(op, Op::Update | Op::CloseAndUpdate) {
+                round.lock().unwrap().note(&app.name, ok);
+            }
             if let Some(job) = jobs.lock().unwrap().get_mut(&app.id) {
                 job.running = false;
                 job.progress = None;
@@ -415,14 +398,7 @@ impl LauncherApp {
     /// Download the setup program of a later Rubigo, start it and close.
     fn update_self(&self, ctx: &egui::Context, version: String, file: LauncherFile) {
         let (job, ctx) = (self.self_job.clone(), ctx.clone());
-        *job.lock().unwrap() = Some(Job {
-            op: Op::Update,
-            running: true,
-            progress: None,
-            log: Vec::new(),
-            error: None,
-            in_use: false,
-        });
+        *job.lock().unwrap() = Some(Job::running(Op::Update));
         std::thread::spawn(move || {
             let report = |ev: Event| {
                 if let (Event::Progress(p), Some(job)) = (ev, job.lock().unwrap().as_mut()) {
@@ -477,18 +453,9 @@ impl LauncherApp {
 
 /// Try the usable installers in preference order until one succeeds.
 fn try_install(app: &App, report: install::Report) -> anyhow::Result<install::Installed> {
-    let candidates = install::candidates(app);
-    let mut last_err = anyhow::anyhow!("no installer for this platform");
-    for inst in candidates {
-        match install::install(app, inst, None, report) {
-            Ok(rec) => return Ok(rec),
-            Err(e) => {
-                report(Event::Log(format!("Failed: {e:#}")));
-                last_err = e;
-            }
-        }
-    }
-    Err(last_err)
+    install::first_that_works(&install::candidates(app), report, |inst| {
+        install::install(app, inst, None, report)
+    })
 }
 
 /// Install the newer version pinned in the catalog, with the installer that was used before.
@@ -532,6 +499,33 @@ fn has_update(app: &App, db: &Db) -> bool {
     db.apps
         .get(&app.id)
         .is_some_and(|rec| install::update_for(app, rec).is_some())
+}
+
+/// What the queue starts now. An app that was updated since by other means leaves the queue.
+fn next_job(queue: &mut Queue, apps: &[App], db: &Db, held: bool) -> Option<(App, Op)> {
+    queue.retain(|id, op| {
+        (apps.iter()).any(|a| a.id == id && (op != Op::Update || has_update(a, db)))
+    });
+    let (id, op) = queue.pop(held)?;
+    let app = apps.iter().find(|a| a.id == id)?;
+    Some((app.clone(), op))
+}
+
+/// Is there nothing left to do for `op`?
+fn done(app: &App, op: Op, db: &Db) -> bool {
+    match op {
+        Op::Install => db.apps.contains_key(&app.id),
+        Op::Update | Op::CloseAndUpdate => !has_update(app, db),
+        Op::Remove => !db.apps.contains_key(&app.id),
+    }
+}
+
+/// A failure is forgotten once there is nothing left to do for its app.
+fn forget_done(jobs: &mut HashMap<String, Job>, apps: &[&App], db: &Db) {
+    jobs.retain(|id, job| {
+        let app = apps.iter().find(|a| &a.id == id);
+        !job.failed() || !app.is_some_and(|a| done(a, job.op, db))
+    });
 }
 
 /// The family for titles and names. egui's `strong()` only changes the colour.
@@ -705,6 +699,25 @@ fn card_stroke(v: &egui::Visuals) -> Color32 {
 }
 
 impl eframe::App for LauncherApp {
+    /// Also called while the window is minimized, when `ui` is not: the queue must go on.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.queue.is_empty() {
+            return;
+        }
+        // Rubigo closes at the end of its own update.
+        let held = (self.self_job.lock().unwrap().as_ref()).is_some_and(|j| j.running);
+        let next = match &*self.loaded.lock().unwrap() {
+            Loaded::Ready { catalog, .. } => {
+                let db = self.all.lock().unwrap();
+                next_job(&mut self.queue, &catalog.apps, &db, held)
+            }
+            _ => None,
+        };
+        if let Some((app, op)) = next {
+            self.start(ctx, &app, op);
+        }
+    }
+
     #[cfg_attr(not(windows), allow(unused_variables))]
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         #[cfg(windows)]
@@ -1069,8 +1082,12 @@ impl eframe::App for LauncherApp {
                             .on_hover_text(format!("{} still waiting", self.queue.len()))
                             .clicked()
                         {
-                            self.queue.clear();
+                            self.queue.retain(|_, _| false);
                         }
+                    }
+                    if let Some(line) = self.queue.summary() {
+                        ui.add_space(6.0);
+                        ui.label(line);
                     }
                 } else if searching || self.view != View::Installed {
                     // What the user already has is never hidden from its own page.
@@ -1170,8 +1187,9 @@ impl eframe::App for LauncherApp {
                                             _ => outline_button(ui, &text),
                                         };
                                         if all.clicked() {
-                                            self.queue =
-                                                apps.iter().map(|a| a.id.clone()).collect();
+                                            for app in &apps {
+                                                self.queue.push(&app.id, Op::Update);
+                                            }
                                         }
                                     }
                                 });
@@ -1280,13 +1298,15 @@ impl eframe::App for LauncherApp {
 
         let action = action.or(sheet_action);
         let launch = launch.or(sheet_launch);
-        self.queue
-            .retain(|id| shown.iter().any(|a| &a.id == id && has_update(a, &db)));
-        let next_update = self
-            .queue
-            .front()
-            .and_then(|id| shown.iter().find(|a| &a.id == id))
-            .map(|a| (*a).clone());
+        // What failed may have been done since by other means: then the failure is history.
+        forget_done(&mut self.jobs.lock().unwrap(), &shown, &db);
+        if let Some((app, op)) = action {
+            self.queue.push(&app.id, op);
+        }
+        if self.queue.ready() {
+            // `logic` starts the first one. The end of each one asks for the next.
+            ctx.request_repaint();
+        }
         let launch_result = launch.and_then(|id| {
             let rec = db.apps.get(&id)?;
             let name = shown.iter().find(|a| a.id == id).map(|a| a.name.clone());
@@ -1300,17 +1320,6 @@ impl eframe::App for LauncherApp {
         #[cfg(windows)]
         if let Some(on) = switch_notices {
             self.set_notices(&ctx, on);
-        }
-        // "Update all": the next one starts when nothing else runs.
-        if action.is_none()
-            && !self.jobs.lock().unwrap().values().any(|j| j.running)
-            && let Some(app) = next_update
-        {
-            self.queue.pop_front();
-            self.start(&ctx, &app, Op::Update);
-        }
-        if let Some((app, op)) = action {
-            self.start(&ctx, &app, op);
         }
         if want_reload {
             self.reload(&ctx);
@@ -1499,7 +1508,7 @@ fn rubigo_update(
                 return;
             };
             // Closing now would cut an installation in two.
-            let busy = jobs.lock().unwrap().values().any(|j| j.running);
+            let busy = jobs.lock().unwrap().values().any(Job::busy);
             let clicked = ui
                 .add_enabled_ui(!busy, |ui| accent_button(ui, "Update and restart"))
                 .inner
@@ -1767,8 +1776,7 @@ fn card(
         .layout(Layout::left_to_right(Align::Center));
     {
         let ui = &mut ui.new_child(foot);
-        let failed = (jobs.lock().unwrap().get(&app.id))
-            .is_some_and(|job| !job.running && job.error.is_some());
+        let failed = (jobs.lock().unwrap().get(&app.id)).is_some_and(Job::failed);
         if failed {
             chip(ui, "Failed, see why", RED);
         } else if let Some(a) = &advice {
@@ -1796,7 +1804,7 @@ fn card(
             chip(ui, topic_name(catalog, t), v.weak_text_color());
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let busy = jobs.lock().unwrap().get(&app.id).is_some_and(|j| j.running);
+            let busy = jobs.lock().unwrap().get(&app.id).is_some_and(Job::busy);
             if advice.is_none() || busy {
                 action_buttons(ui, app, db, jobs, action, launch, false);
             } else if plain_button(ui, "Update").clicked() {
@@ -1899,7 +1907,7 @@ fn sheet(
         job_log(ui, app, jobs);
 
         ui.add_space(4.0);
-        let busy = jobs.lock().unwrap().get(&app.id).is_some_and(|j| j.running);
+        let busy = jobs.lock().unwrap().get(&app.id).is_some_and(Job::busy);
         let mut ask = false;
         ui.horizontal(|ui| {
             maturity_chip(ui, app.maturity.as_ref(), true);
@@ -2328,7 +2336,12 @@ fn action_buttons(
     full: bool,
 ) {
     ui.spacing_mut().item_spacing.x = 8.0;
-    if let Some(job) = jobs.lock().unwrap().get(&app.id).filter(|j| j.running) {
+    if let Some(job) = jobs.lock().unwrap().get(&app.id).filter(|j| j.busy()) {
+        if job.waiting {
+            ui.weak("Waiting…")
+                .on_hover_text("It starts when the ones before it are done");
+            return;
+        }
         match job.progress {
             Some(p) => {
                 let color = accent(ui.visuals());
@@ -2419,6 +2432,78 @@ fn link_allowed(url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two apps at version 2.0 in the catalog. On this computer: the first at 2.0, the second at
+    /// 1.0.
+    fn two_apps() -> ([App; 2], Db) {
+        let platform = Platform::current().unwrap();
+        let app = |id: &str| -> App {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "name": id, "summary": "", "license": "MIT", "homepage": "",
+                "source_code": "", "topics": [], "installers": [{"platform": platform,
+                "kind": "download", "format": "installer", "url": "https://example.org/a",
+                "version": "2.0"}]
+            }))
+            .unwrap()
+        };
+        let apps = [app("a"), app("b")];
+        let mut db = Db::default();
+        for (app, version) in apps.iter().zip(["2.0", "1.0"]) {
+            let rec = serde_json::json!({
+                "method": "", "installer": app.installers[0], "version": version
+            });
+            db.apps
+                .insert(app.id.clone(), serde_json::from_value(rec).unwrap());
+        }
+        (apps, db)
+    }
+
+    #[test]
+    fn done_means_nothing_left_to_do() {
+        let ([a, b], db) = two_apps();
+        let none = Db::default();
+        assert!(done(&a, Op::Install, &db) && !done(&a, Op::Install, &none));
+        assert!(!done(&a, Op::Remove, &db) && done(&a, Op::Remove, &none));
+        for op in [Op::Update, Op::CloseAndUpdate] {
+            assert!(done(&a, op, &db) && !done(&b, op, &db));
+        }
+    }
+
+    #[test]
+    fn a_failure_is_forgotten_only_once_the_app_is_done() {
+        let ([a, b], db) = two_apps();
+        let job = |running, error: Option<&str>| {
+            let mut job = Job::running(Op::Update);
+            job.running = running;
+            job.error = error.map(str::to_owned);
+            job
+        };
+        let left = |make: &dyn Fn() -> Job| {
+            let ids = ["a", "b", "gone"];
+            let mut jobs: HashMap<_, _> = ids.map(|id| (id.to_owned(), make())).into();
+            forget_done(&mut jobs, &[&a, &b], &db);
+            let mut left: Vec<_> = jobs.into_keys().collect();
+            left.sort();
+            left
+        };
+        assert_eq!(left(&|| job(false, Some("why"))), ["b", "gone"]);
+        // The log of what runs, or of what worked, stays.
+        assert_eq!(left(&|| job(true, None)), ["a", "b", "gone"]);
+        assert_eq!(left(&|| job(false, None)), ["a", "b", "gone"]);
+    }
+
+    #[test]
+    fn the_queue_leaves_out_what_was_updated_since() {
+        let (apps, db) = two_apps();
+        let jobs = Jobs::default();
+        let mut queue = Queue::new(jobs.clone());
+        queue.push("a", Op::Update);
+        queue.push("b", Op::Update);
+        assert!(next_job(&mut queue, &apps, &db, true).is_none());
+        let (next, op) = next_job(&mut queue, &apps, &db, false).unwrap();
+        assert_eq!((next.id.as_str(), op), ("b", Op::Update));
+        assert!(queue.is_empty() && !jobs.lock().unwrap().contains_key("a"));
+    }
 
     #[test]
     fn no_flaw_found_is_not_said_when_some_were_not_checked() {
