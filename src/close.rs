@@ -52,13 +52,18 @@ pub fn close_app(dir: &Path) -> Result<()> {
 /// Does this program run? `exe` is its full path.
 #[cfg(windows)]
 fn is_open(exe: &str) -> bool {
-    let dir = Path::new(exe).parent().map(|d| d.display().to_string());
-    dir.is_some_and(|dir| {
-        running(&dir)
-            .into_iter()
-            .filter_map(program)
-            .any(|p| p.to_lowercase() == exe.to_lowercase())
-    })
+    // Windows also knows "C:\Program Files" as "C:\PROGRA~1": compare the real paths.
+    let real = |path: &str| {
+        let real = std::fs::canonicalize(path).ok();
+        real.map_or(path.to_lowercase(), |p| p.to_string_lossy().to_lowercase())
+    };
+    let want = real(exe);
+    let name = want.rsplit('\\').next().unwrap_or_default();
+    processes()
+        .into_iter()
+        .filter(|(_, file)| file.to_lowercase() == name)
+        .filter_map(|(pid, _)| program(pid))
+        .any(|p| real(&p) == want)
 }
 
 #[cfg(not(windows))]
@@ -353,6 +358,9 @@ mod tests {
         let (mut mine, mut other) = (start(a.path()), start(b.path()));
         let exe = |dir: &Path| dir.join("PING.exe").display().to_string();
         assert!(is_open(&exe(a.path())));
+        // The same file, written in another way.
+        let name = a.path().file_name().unwrap();
+        assert!(is_open(&exe(&a.path().join("..").join(name))));
         close_app(a.path()).unwrap();
         assert!(!is_open(&exe(a.path())));
         assert!(is_open(&exe(b.path())));
