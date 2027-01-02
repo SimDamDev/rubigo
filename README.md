@@ -105,7 +105,9 @@ is recorded in `installed.json` in the same directory.
 When the catalog pins a newer version than the installed one, the app shows an **Update** button,
 and the Updates tab counts them. Nothing is updated without your click. Whatever you click, one app is
 installed at a time and the others wait; when Windows is busy with another installation, Rubigo waits
-too. At the end, the page says what was updated and what was not. The update keeps the
+too. There is one Rubigo window: starting Rubigo again shows it. While the window installs, the
+commands `install`, `update` and `remove` refuse and say so. Closing the window during an installation
+asks first: stay, or close after the app in progress. At the end, the page says what was updated and what was not. The update keeps the
 format you installed, and the files the app added to its own directory. If the app is running, the
 update stops and the installed version stays in place; **Close it and update** closes the app,
 updates it and opens it again. A window that asks about unsaved work is never forced to close. Rubigo never replaces a version with an
@@ -205,6 +207,7 @@ To cut a release: `git tag v0.2.0 && git push origin v0.2.0`.
 
 - `src/catalog.rs`: catalog data model (mirrors the catalog's JSON Schema) and loading/caching
 - `src/found.rs`: apps installed without Rubigo
+- `src/queue.rs`, `src/lock.rs`: one installation at a time, in one window and between two Rubigo
 - `src/install.rs`: installers, uninstall, launch, `installed.json`
 - `src/ui.rs`: egui front end
 - `src/main.rs`: CLI entry point

@@ -4,12 +4,15 @@ mod catalog;
 mod close;
 mod found;
 mod install;
+mod lock;
 mod notify;
 mod paths;
 mod queue;
 mod selfupdate;
 mod setup;
 mod ui;
+
+use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
 
@@ -67,6 +70,20 @@ fn main() -> Result<()> {
 }
 
 fn gui(source: String, updates: bool) -> Result<()> {
+    // Held until the window closes.
+    let window = match lock::window() {
+        Ok(Some(lock)) => Some(lock),
+        Ok(None) => {
+            eprintln!("Rubigo is already open");
+            return lock::show_window(updates);
+        }
+        // A disk that knows no locks: a second window is better than none.
+        Err(e) => {
+            eprintln!("warning: {e:#}");
+            None
+        }
+    };
+    let alone = window.is_some();
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Rubigo")
@@ -86,7 +103,13 @@ fn gui(source: String, updates: bool) -> Result<()> {
     eframe::run_native(
         "ch.simdam.launcher",
         options,
-        Box::new(move |cc| Ok(Box::new(ui::LauncherApp::new(cc, source, updates)))),
+        Box::new(move |cc| {
+            let app = ui::LauncherApp::new(cc, source, updates);
+            if alone {
+                app.listen(&cc.egui_ctx);
+            }
+            Ok(Box::new(app))
+        }),
     )
     .map_err(|e| anyhow!("{e}"))
 }
@@ -96,6 +119,11 @@ fn cli(source: &str, cmd: &str, id: Option<&str>) -> Result<()> {
         if let install::Event::Log(line) = ev {
             eprintln!("{line}");
         }
+    };
+    // The window or another command may be installing: then refuse, and do not start a second one.
+    let _lock = match cmd {
+        "install" | "update" | "remove" => Some(lock::installing(1, Duration::ZERO, &report)?),
+        _ => None,
     };
     let mut db = install::Db::load();
     if cmd == "run" || cmd == "remove" {
@@ -109,8 +137,9 @@ fn cli(source: &str, cmd: &str, id: Option<&str>) -> Result<()> {
             return install::launch(&rec);
         }
         install::uninstall(id, &rec, &report)?;
-        db.apps.remove(id);
-        return db.save();
+        return db.change(|apps| {
+            apps.remove(id);
+        });
     }
 
     let (cat, warning) = catalog::load(source)?;
@@ -152,8 +181,9 @@ fn cli(source: &str, cmd: &str, id: Option<&str>) -> Result<()> {
                 install::install(app, inst, db.apps.get(id), &report)
             })?;
             println!("installed {} ({})", app.name, rec.run.join(" "));
-            db.apps.insert(app.id.clone(), rec);
-            db.save()
+            db.change(|apps| {
+                apps.insert(app.id.clone(), rec);
+            })
         }
         "update" => {
             if let Some(id) = id {
@@ -182,8 +212,9 @@ fn cli(source: &str, cmd: &str, id: Option<&str>) -> Result<()> {
                             app.name,
                             install::new_version(inst, rec)
                         );
-                        db.apps.insert(app.id.clone(), new);
-                        db.save()?;
+                        db.change(|apps| {
+                            apps.insert(app.id.clone(), new);
+                        })?;
                         done += 1;
                     }
                     Err(e) => {
