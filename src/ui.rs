@@ -1,6 +1,7 @@
 //! egui front end.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -18,8 +19,9 @@ use crate::found;
 use crate::install::{self, Db, Event};
 use crate::lock;
 use crate::notify::{self, Kind};
-use crate::queue::{Job, Jobs, Op, Queue, Round};
+use crate::queue::{End, Job, Jobs, Op, Queue, Round};
 use crate::selfupdate;
+use crate::setup;
 
 const ACCENT: Color32 = Color32::from_rgb(124, 92, 255);
 
@@ -274,15 +276,11 @@ impl LauncherApp {
         if !matches!(self.closing, Closing::Ask | Closing::AfterThis) {
             return;
         }
-        let id = (self.jobs.lock().unwrap().iter())
-            .find(|(_, j)| j.running)
-            .map(|(id, _)| id.clone());
-        let name = match (&*self.loaded.lock().unwrap(), id) {
-            (Loaded::Ready { catalog, .. }, Some(id)) => (catalog.apps.iter())
-                .find(|a| a.id == id)
-                .map(|a| a.name.clone()),
+        let name = match &*self.loaded.lock().unwrap() {
+            Loaded::Ready { catalog, .. } => running_app(catalog, &self.jobs),
             _ => None,
         };
+        let setup = (self.jobs.lock().unwrap().values()).find_map(|j| j.setup.clone());
         let name = name.as_deref().unwrap_or("an app");
         let waiting = self.queue.len();
         let shown = egui::Modal::new(egui::Id::unique("closing")).show(ctx, |ui| {
@@ -312,6 +310,10 @@ impl LauncherApp {
             };
             if let Some(line) = queue {
                 ui.label(line);
+            }
+            if let Some(stop) = &setup {
+                ui.add_space(6.0);
+                waiting_line(ui, name, stop);
             }
             ui.add_space(10.0);
             ui.horizontal(|ui| {
@@ -543,6 +545,7 @@ fn run_job(
             match ev {
                 Event::Log(line) => job.log.push(line),
                 Event::Progress(p) => job.progress = p,
+                Event::Waiting(stop) => job.setup = Some(stop),
             }
         }
         repaint();
@@ -552,7 +555,13 @@ fn run_job(
         rescan(&desk.loaded, &desk.db, &desk.all);
         Ok(())
     });
+    let end = match &result {
+        Ok(()) => End::Done,
+        Err(e) if e.is::<setup::Unsure>() => End::Unsure,
+        Err(_) => End::Failed,
+    };
     let (text, ok) = match (&result, op) {
+        _ if end == End::Unsure => (format!("{}: to check", app.name), false),
         (Ok(()), Op::Install) => (format!("{} is installed", app.name), true),
         (Ok(()), Op::Update | Op::CloseAndUpdate) => (format!("{} is up to date", app.name), true),
         (Ok(()), Op::Remove) => (format!("{} was removed", app.name), true),
@@ -563,12 +572,14 @@ fn run_job(
         (Err(_), Op::Remove) => (format!("Could not remove {}", app.name), false),
     };
     desk.toasts.lock().unwrap().push(Toast::new(text, ok));
-    if matches!(op, Op::Update | Op::CloseAndUpdate) {
-        desk.round.lock().unwrap().note(&app.name, ok);
+    if matches!(op, Op::Update | Op::CloseAndUpdate) || end == End::Unsure {
+        desk.round.lock().unwrap().note(&app.name, end);
     }
     if let Some(job) = desk.jobs.lock().unwrap().get_mut(&app.id) {
         job.running = false;
         job.progress = None;
+        job.setup = None;
+        job.unsure = end == End::Unsure;
         if let Err(e) = result {
             job.log.push(format!("Error: {e:#}"));
             job.in_use = e.downcast_ref::<close::InUse>().is_some();
@@ -704,6 +715,14 @@ fn done(app: &App, op: Op, db: &Db) -> bool {
         Op::Update | Op::CloseAndUpdate => !has_update(app, db),
         Op::Remove => !db.apps.contains_key(&app.id),
     }
+}
+
+/// The name of the app that is being installed, updated or removed.
+fn running_app(catalog: &Catalog, jobs: &Mutex<HashMap<String, Job>>) -> Option<String> {
+    let jobs = jobs.lock().unwrap();
+    let (id, _) = jobs.iter().find(|(_, j)| j.running)?;
+    let app = catalog.apps.iter().find(|a| &a.id == id)?;
+    Some(app.name.clone())
 }
 
 /// A failure is forgotten once there is nothing left to do for its app.
@@ -1281,6 +1300,12 @@ impl eframe::App for LauncherApp {
                         {
                             self.queue.retain(|_, _| false);
                         }
+                    }
+                    let setup = (self.jobs.lock().unwrap().values()).find_map(|j| j.setup.clone());
+                    if let Some(stop) = setup {
+                        ui.add_space(6.0);
+                        let name = running_app(catalog, &self.jobs);
+                        waiting_line(ui, name.as_deref().unwrap_or("an app"), &stop);
                     }
                     if let Some(line) = self.queue.summary() {
                         ui.add_space(6.0);
@@ -1973,8 +1998,11 @@ fn card(
         .layout(Layout::left_to_right(Align::Center));
     {
         let ui = &mut ui.new_child(foot);
-        let failed = (jobs.lock().unwrap().get(&app.id)).is_some_and(Job::failed);
-        if failed {
+        let (failed, unsure) = (jobs.lock().unwrap().get(&app.id))
+            .map_or((false, false), |j| (j.failed(), j.failed() && j.unsure));
+        if unsure {
+            chip(ui, "To check, see why", AMBER);
+        } else if failed {
             chip(ui, "Failed, see why", RED);
         } else if let Some(a) = &advice {
             match a.kind {
@@ -2258,13 +2286,14 @@ fn job_error(
         && !job.running
     {
         ui.add_space(6.0);
+        let color = if job.unsure { AMBER } else { RED };
         egui::Frame::new()
-            .fill(RED.gamma_multiply(0.14))
+            .fill(color.gamma_multiply(0.14))
             .corner_radius(8)
             .inner_margin(egui::Margin::symmetric(10, 8))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.colored_label(RED, err);
+                ui.colored_label(ink(ui, color), err);
                 if job.in_use
                     && accent_button(ui, "Close it and update")
                         .on_hover_text("The app closes, updates and opens again")
@@ -2522,6 +2551,24 @@ fn icon(ui: &mut egui::Ui, app: &App, size: f32) {
     }
 }
 
+/// "Rubigo waits for the setup program of this app", and the button that ends the wait.
+fn waiting_line(ui: &mut egui::Ui, name: &str, stop: &AtomicBool) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(format!("Waiting for the setup program of {name}."));
+        stop_waiting(ui, stop);
+    });
+}
+
+fn stop_waiting(ui: &mut egui::Ui, stop: &AtomicBool) {
+    let button = ui.small_button("Stop waiting").on_hover_text(
+        "The setup program stays open. Rubigo goes on, and does not count the app as installed \
+         until Windows lists it.",
+    );
+    if button.clicked() {
+        stop.store(true, Ordering::Relaxed);
+    }
+}
+
 /// Install / Open / Remove, or the progress of a running job. `full` is for the page of the app.
 fn action_buttons(
     ui: &mut egui::Ui,
@@ -2553,6 +2600,11 @@ fn action_buttons(
             }
             None => {
                 ui.spinner();
+                if let Some(stop) = &job.setup {
+                    ui.weak("Its setup is open…");
+                    stop_waiting(ui, stop);
+                    return;
+                }
                 ui.weak(match job.op {
                     Op::Install => "Installing…",
                     Op::Update | Op::CloseAndUpdate => "Updating…",
@@ -2733,6 +2785,96 @@ mod tests {
         }
         let (next, _) = next_job(&mut queue, &apps, &db, false).unwrap();
         assert_eq!(next.id, "b");
+    }
+
+    /// The user stops waiting for a setup: the app is not said to be up to date, and the queue
+    /// goes on.
+    #[test]
+    fn a_setup_left_open_is_named_at_the_end() {
+        let ([a, b], db) = two_apps();
+        let apps = [a, b];
+        let jobs = Jobs::default();
+        let mut queue = Queue::new(jobs.clone());
+        queue.push("a", Op::Install);
+        queue.push("b", Op::Update);
+        let desk = Desk {
+            loaded: Arc::new(Mutex::new(Loaded::Loading)),
+            db: Arc::default(),
+            all: Arc::default(),
+            jobs: jobs.clone(),
+            toasts: Arc::default(),
+            round: queue.round.clone(),
+        };
+        let (app, op) = next_job(&mut queue, &apps, &db, false).unwrap();
+        (jobs.lock().unwrap()).insert(app.id.clone(), Job::running(op));
+        run_job(&desk, &app, op, &|| {}, |report| {
+            let stop = Arc::new(AtomicBool::new(false));
+            report(Event::Waiting(stop.clone()));
+            // What the button does.
+            let button = jobs.lock().unwrap()["a"].setup.clone().unwrap();
+            button.store(true, Ordering::Relaxed);
+            assert!(stop.load(Ordering::Relaxed));
+            Err(setup::Unsure("left open".into()).into())
+        });
+        {
+            let jobs = jobs.lock().unwrap();
+            assert!(jobs["a"].failed() && jobs["a"].unsure && jobs["a"].setup.is_none());
+        }
+        let toast = desk.toasts.lock().unwrap().pop().unwrap();
+        assert!(
+            !toast.ok && toast.text.contains("to check"),
+            "{}",
+            toast.text
+        );
+        let (next, _) = next_job(&mut queue, &apps, &db, false).unwrap();
+        assert_eq!(next.id, "b");
+        // The line comes once the other one is done too.
+        assert_eq!(queue.summary(), None);
+        jobs.lock().unwrap().remove("b");
+        assert_eq!(queue.summary().as_deref(), Some("To check: a."));
+    }
+
+    #[test]
+    fn a_plain_failure_is_not_something_to_check() {
+        let ([a, _], _) = two_apps();
+        let jobs = Jobs::default();
+        let queue = Queue::new(jobs.clone());
+        let desk = Desk {
+            loaded: Arc::new(Mutex::new(Loaded::Loading)),
+            db: Arc::default(),
+            all: Arc::default(),
+            jobs: jobs.clone(),
+            toasts: Arc::default(),
+            round: queue.round.clone(),
+        };
+        for (result, text) in [
+            (Err(anyhow::anyhow!("no")), "Could not install a"),
+            (Ok(()), "a is installed"),
+        ] {
+            (jobs.lock().unwrap()).insert("a".into(), Job::running(Op::Install));
+            let failed = result.is_err();
+            run_job(&desk, &a, Op::Install, &|| {}, |_| result);
+            let jobs = jobs.lock().unwrap();
+            assert_eq!((jobs["a"].failed(), jobs["a"].unsure), (failed, false));
+            let toast = desk.toasts.lock().unwrap().pop().unwrap();
+            assert_eq!((toast.text.as_str(), toast.ok), (text, !failed));
+        }
+        assert_eq!(queue.summary(), None);
+    }
+
+    #[test]
+    fn the_app_that_runs_is_named() {
+        let (apps, _) = two_apps();
+        let mut catalog: Catalog =
+            serde_json::from_str(r#"{"schema_version": 1, "topics": [], "apps": []}"#).unwrap();
+        catalog.apps = apps.into();
+        catalog.apps[1].name = "App B".into();
+        let mut done = Job::running(Op::Install);
+        done.running = false;
+        let jobs = Mutex::new(HashMap::from([("a".to_owned(), done)]));
+        assert_eq!(running_app(&catalog, &jobs), None);
+        (jobs.lock().unwrap()).insert("b".into(), Job::running(Op::Install));
+        assert_eq!(running_app(&catalog, &jobs).as_deref(), Some("App B"));
     }
 
     /// A window that is not on a screen. It reads the list of this computer and changes nothing.

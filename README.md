@@ -107,7 +107,10 @@ and the Updates tab counts them. Nothing is updated without your click. Whatever
 installed at a time and the others wait; when Windows is busy with another installation, Rubigo waits
 too. There is one Rubigo window: starting Rubigo again shows it. While the window installs, the
 commands `install`, `update` and `remove` refuse and say so. Closing the window during an installation
-asks first: stay, or close after the app in progress. At the end, the page says what was updated and what was not. The update keeps the
+asks first: stay, or close after the app in progress. While a setup program is open, Rubigo
+names it, and **Stop waiting** lets the others go on without it. After a setup program, Rubigo looks for
+the change in the list of installed programs of Windows: without one, the app is "to check", and not said
+to be up to date. At the end, the page says what was updated and what was not. The update keeps the
 format you installed, and the files the app added to its own directory. If the app is running, the
 update stops and the installed version stays in place; **Close it and update** closes the app,
 updates it and opens it again. A window that asks about unsaved work is never forced to close. Rubigo never replaces a version with an

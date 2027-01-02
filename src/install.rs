@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -19,6 +19,9 @@ pub enum Event {
     Log(String),
     /// Fraction done, when known.
     Progress(Option<f32>),
+    /// Rubigo waits for a setup program. Once this is set, it goes on without it.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Waiting(Arc<AtomicBool>),
 }
 
 pub type Report<'a> = &'a (dyn Fn(Event) + Sync);
@@ -267,26 +270,47 @@ pub fn new_version<'a>(inst: &'a Installer, rec: &'a Installed) -> &'a str {
     }
 }
 
+/// "artcraft-v0.41.1-rc2" -> [0, 41, 1] and "-rc2"
+fn numbers(v: &str) -> Option<(Vec<u64>, &str)> {
+    let v = &v[v.find(|c: char| c.is_ascii_digit())?..];
+    let end = v
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(v.len());
+    let mut nums = v[..end]
+        .trim_end_matches('.')
+        .split('.')
+        .map(|n| n.parse().ok())
+        .collect::<Option<Vec<u64>>>()?;
+    while nums.last() == Some(&0) {
+        nums.pop();
+    }
+    Some((nums, &v[end..]))
+}
+
+/// Can `listed`, from the list of Windows, be `version`? Many setups leave out the last number:
+/// "5.0.2" is "5.0.2.5423". Less than three numbers say too little.
+fn stands_for(listed: &str, version: &str) -> bool {
+    match (numbers(listed), numbers(version)) {
+        (Some((listed, a)), Some((version, b))) => {
+            a == b && (listed == version || listed.len() >= 3 && version.starts_with(&listed))
+        }
+        _ => false,
+    }
+}
+
+/// The version that `rec` has now, when its setup program ended after Rubigo stopped looking:
+/// `listed`, what Windows says, is the one of the catalog and not the one of the record.
+pub fn finished_since(app: &App, rec: &Installed, listed: &str) -> Option<String> {
+    let new = new_version(update_for(app, rec)?, rec);
+    let old = rec.version.as_deref()?;
+    (has_own_setup(rec) && stands_for(listed, new) && !stands_for(listed, old))
+        .then(|| new.to_owned())
+}
+
 /// Is version `new` later than `old`? False when the two cannot be compared: no update is
 /// better than a downgrade.
 pub fn newer(new: &str, old: &str) -> bool {
-    // "artcraft-v0.41.1-rc2" -> [0, 41, 1] and "-rc2"
-    fn split(v: &str) -> Option<(Vec<u64>, &str)> {
-        let v = &v[v.find(|c: char| c.is_ascii_digit())?..];
-        let end = v
-            .find(|c: char| !c.is_ascii_digit() && c != '.')
-            .unwrap_or(v.len());
-        let mut nums = v[..end]
-            .trim_end_matches('.')
-            .split('.')
-            .map(|n| n.parse().ok())
-            .collect::<Option<Vec<u64>>>()?;
-        while nums.last() == Some(&0) {
-            nums.pop();
-        }
-        Some((nums, &v[end..]))
-    }
-    let (Some((new, new_tail)), Some((old, old_tail))) = (split(new), split(old)) else {
+    let (Some((new, new_tail)), Some((old, old_tail))) = (numbers(new), numbers(old)) else {
         return false;
     };
     match new.cmp(&old) {
@@ -295,7 +319,8 @@ pub fn newer(new: &str, old: &str) -> bool {
     }
 }
 
-/// Try the installers in order until one succeeds, or until the user says no.
+/// Try the installers in order until one succeeds, until the user says no, or until one may still
+/// be at work.
 pub fn first_that_works(
     installers: &[&Installer],
     report: Report,
@@ -307,7 +332,7 @@ pub fn first_that_works(
             Ok(rec) => return Ok(rec),
             Err(e) => {
                 report(Event::Log(format!("Failed: {e:#}")));
-                if e.is::<setup::Stopped>() {
+                if e.is::<setup::Stopped>() || e.is::<setup::Unsure>() {
                     return Err(e);
                 }
                 last = e;
@@ -383,10 +408,17 @@ pub fn install(
                 "--disable-interactivity",
             ];
             let pause = Duration::from_secs(10);
+            let refused = AtomicBool::new(false);
+            let watch = |ev: Event| {
+                if matches!(&ev, Event::Log(line) if setup::refused(line)) {
+                    refused.store(true, Ordering::Relaxed);
+                }
+                report(ev);
+            };
             let code = setup::when_free(setup::WINGET_BUSY, pause, report, || {
-                Ok(run_status(&argv, report)?.code())
+                Ok(run_status(&argv, &watch)?.code())
             })?;
-            setup::winget_result(code)?;
+            setup::winget_result(code, refused.into_inner())?;
             forget_offer(package);
         }
         InstallerKind::Homebrew { package, cask } => {
@@ -900,9 +932,10 @@ fn install_download(
         }
         #[cfg(windows)]
         if res.file_name.to_lowercase().ends_with(".exe") {
-            if setup::run_exe(&file, previous.is_some(), report)? {
-                let _ = std::fs::remove_file(&file);
-            }
+            let before = found::trace(app);
+            let proof = || found::trace(app).since(&before);
+            setup::run_exe(&file, previous.is_some(), &proof, report)?;
+            let _ = std::fs::remove_file(&file);
             return Ok(());
         }
         report(Event::Log(
@@ -1232,6 +1265,8 @@ mod tests {
         };
         assert_eq!(tries(|| anyhow!("no such file")), 2);
         assert_eq!(tries(|| setup::Stopped("cancelled".into()).into()), 1);
+        // The first one may still be at work.
+        assert_eq!(tries(|| setup::Unsure("still open".into()).into()), 1);
     }
 
     #[test]

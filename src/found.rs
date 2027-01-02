@@ -8,6 +8,8 @@ use std::collections::BTreeMap;
 
 use crate::catalog::{App, DownloadFormat, Installer, InstallerKind};
 use crate::install::{self, Db, Installed};
+#[cfg(any(windows, test))]
+use crate::setup::Proof;
 
 /// One program that Windows lists as installed.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -19,6 +21,8 @@ pub struct Program {
     pub exe: Option<String>,
     /// Installed for all the users of this computer, not only for this one.
     pub everyone: bool,
+    /// When Windows last wrote this entry, in its own units.
+    pub written: u64,
 }
 
 impl Program {
@@ -52,6 +56,11 @@ fn merge_programs(db: &Db, apps: &[App], programs: &[Program]) -> Db {
                 if rec.version.is_none() {
                     rec.version = program.version.clone();
                 }
+                if let Some(listed) = &program.version
+                    && let Some(version) = install::finished_since(app, rec, listed)
+                {
+                    rec.version = Some(version);
+                }
                 if rec.run.is_empty() {
                     rec.run = program.run();
                 }
@@ -69,6 +78,63 @@ fn merge_programs(db: &Db, apps: &[App], programs: &[Program]) -> Db {
 /// Does Windows still list this app?
 pub fn listed(name: &str, developer: &str) -> bool {
     programs().iter().any(|p| same(name, developer, p))
+}
+
+/// What Windows knows of an app, to compare before and after its setup program.
+#[cfg(any(windows, test))]
+pub struct Trace {
+    /// Its entries, each with the size and the date of its program.
+    own: Vec<(Program, Option<(u64, std::time::SystemTime)>)>,
+    /// The names of all the entries.
+    names: Vec<String>,
+}
+
+#[cfg(windows)]
+pub fn trace(app: &App) -> Trace {
+    trace_in(app, programs())
+}
+
+#[cfg(any(windows, test))]
+fn trace_in(app: &App, programs: Vec<Program>) -> Trace {
+    let names = programs.iter().map(|p| p.name.clone()).collect();
+    let own = programs
+        .into_iter()
+        .filter(|p| same(&app.name, &app.developer, p))
+        .map(|p| {
+            let file = p.exe.as_ref().and_then(|exe| std::fs::metadata(exe).ok());
+            let stamp = file.and_then(|f| Some((f.len(), f.modified().ok()?)));
+            (p, stamp)
+        })
+        .collect();
+    Trace { own, names }
+}
+
+#[cfg(any(windows, test))]
+impl Trace {
+    /// What changed since `before`.
+    pub fn since(&self, before: &Self) -> Proof {
+        let entry = |p: &Program| (p.name.clone(), p.version.clone(), p.everyone, p.written);
+        if self.own.is_empty() {
+            // Windows may list the app under a name that Rubigo does not match: then any new entry
+            // counts. But an entry that was there and is gone is an update halfway.
+            let new = self.names.iter().any(|n| !before.names.contains(n));
+            return match before.own.is_empty() && new {
+                true => Proof::Listed,
+                false => Proof::Nothing,
+            };
+        }
+        let old: Vec<_> = before.own.iter().map(|(p, _)| entry(p)).collect();
+        if self.own.iter().any(|(p, _)| !old.contains(&entry(p))) {
+            return Proof::Listed;
+        }
+        let other = |file: &Option<(u64, std::time::SystemTime)>| {
+            file.is_some() && !before.own.iter().any(|(_, old)| old == file)
+        };
+        match self.own.iter().any(|(_, file)| other(file)) {
+            true => Proof::Files,
+            false => Proof::Nothing,
+        }
+    }
 }
 
 /// Is the copy in place installed for all the users? False when this user also has their own.
@@ -219,27 +285,69 @@ fn programs() -> Vec<Program> {
     for (root, everyone) in [(CURRENT_USER, false), (LOCAL_MACHINE, true)] {
         for path in PATHS {
             let Ok(list) = root.open(path) else { continue };
-            let Ok(keys) = list.keys() else { continue };
-            for key in keys.filter_map(|k| list.open(k).ok()) {
-                let text = |v: &str| key.get_string(v).ok().filter(|s| !s.trim().is_empty());
-                let Some(name) = text("DisplayName") else {
-                    continue;
-                };
-                let link = link_of(&name, &links);
-                out.push(Program {
-                    name,
-                    version: text("DisplayVersion"),
-                    publisher: text("Publisher").unwrap_or_default(),
-                    exe: text("DisplayIcon")
-                        .and_then(|i| exe_of(&i))
-                        .filter(|p| std::path::Path::new(p).is_file())
-                        .or(link),
-                    everyone,
-                });
-            }
+            read_list(&list, everyone, &links, &mut out);
         }
     }
     out
+}
+
+/// The programs of one `Uninstall` key.
+#[cfg(windows)]
+fn read_list(
+    list: &windows_registry::Key,
+    everyone: bool,
+    links: &[(String, String)],
+    out: &mut Vec<Program>,
+) {
+    let Ok(keys) = list.keys() else { return };
+    for key in keys.filter_map(|k| list.open(k).ok()) {
+        let text = |v: &str| key.get_string(v).ok().filter(|s| !s.trim().is_empty());
+        let Some(name) = text("DisplayName") else {
+            continue;
+        };
+        let link = link_of(&name, links);
+        out.push(Program {
+            name,
+            version: text("DisplayVersion"),
+            publisher: text("Publisher").unwrap_or_default(),
+            exe: text("DisplayIcon")
+                .and_then(|i| exe_of(&i))
+                .filter(|p| std::path::Path::new(p).is_file())
+                .or(link),
+            everyone,
+            written: written(&key),
+        });
+    }
+}
+
+/// When a registry key was last written, as Windows counts the time. 0 when it does not say.
+#[cfg(windows)]
+fn written(key: &windows_registry::Key) -> u64 {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Registry::RegQueryInfoKeyW;
+    let mut time = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    // SAFETY: the key is open, and Windows accepts null for what is not asked.
+    unsafe {
+        RegQueryInfoKeyW(
+            key.as_raw(),
+            null_mut(),
+            null_mut(),
+            null(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut time,
+        );
+    }
+    u64::from(time.dwHighDateTime) << 32 | u64::from(time.dwLowDateTime)
 }
 
 /// The shortcut of a program, from the name that Windows lists.
@@ -297,7 +405,95 @@ mod tests {
             publisher: publisher.into(),
             exe: None,
             everyone: false,
+            written: 0,
         }
+    }
+
+    fn app(name: &str) -> App {
+        serde_json::from_value(serde_json::json!({
+            "id": "org.example.App", "name": name, "summary": "", "license": "MIT",
+            "homepage": "", "source_code": "", "topics": [], "installers": []
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn an_installation_leaves_a_trace_in_windows() {
+        let app = app("App");
+        let other = program("Other", "", "1.0");
+        let old = program("App 1.0", "", "1.0");
+        let touched = Program {
+            written: 7,
+            ..old.clone()
+        };
+        let since = |before: &[&Program], now: &[&Program]| {
+            let trace = |list: &[&Program]| trace_in(&app, list.iter().copied().cloned().collect());
+            trace(now).since(&trace(before))
+        };
+        let new = program("App 2.0", "", "2.0");
+        for (before, now, proof) in [
+            (&[&other, &old][..], &[&other, &old][..], Proof::Nothing),
+            (&[&other, &old], &[&other, &new], Proof::Listed),
+            // The same version, written again.
+            (&[&old], &[&touched], Proof::Listed),
+            // Another app was installed meanwhile.
+            (&[&old], &[&old, &other], Proof::Nothing),
+            // The old one is removed, the new one not there yet.
+            (&[&old, &other], &[&other], Proof::Nothing),
+            (&[&old], &[&other], Proof::Nothing),
+            (&[&other], &[&other, &new], Proof::Listed),
+            // Listed under a name that is not the one of the catalog.
+            (&[], &[&other], Proof::Listed),
+            (&[&other], &[&other], Proof::Nothing),
+        ] {
+            assert_eq!(since(before, now), proof, "{before:?} {now:?}");
+        }
+    }
+
+    #[test]
+    fn another_program_file_is_a_weaker_trace() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("app.exe");
+        let app = app("App");
+        let listed = Program {
+            exe: Some(exe.display().to_string()),
+            ..program("App", "", "1.0")
+        };
+        let trace = || trace_in(&app, vec![listed.clone()]);
+        std::fs::write(&exe, "1").unwrap();
+        let before = trace();
+        assert_eq!(trace().since(&before), Proof::Nothing);
+        // Removed, before the new one comes.
+        std::fs::remove_file(&exe).unwrap();
+        assert_eq!(trace().since(&before), Proof::Nothing);
+        std::fs::write(&exe, "22").unwrap();
+        assert_eq!(trace().since(&before), Proof::Files);
+    }
+
+    /// In a key of its own, not in the list of this computer.
+    #[cfg(windows)]
+    #[test]
+    fn windows_says_when_an_entry_was_written() {
+        let path = format!(r"Software\Rubigo test {}", std::process::id());
+        let list = windows_registry::CURRENT_USER.create(&path).unwrap();
+        let key = list.create("App").unwrap();
+        let read = || {
+            let mut out = Vec::new();
+            read_list(&list, false, &[], &mut out);
+            trace_in(&app("App"), out)
+        };
+        key.set_string("DisplayName", "App").unwrap();
+        key.set_string("DisplayVersion", "1.0").unwrap();
+        let before = read();
+        let same = read().since(&before);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        key.set_string("EstimatedSize", "1").unwrap();
+        let touched = read().since(&before);
+        windows_registry::CURRENT_USER.remove_tree(&path).unwrap();
+        // A date of Windows, in tenths of a microsecond since 1601: this one is 2024.
+        let date = 133_485_408_000_000_000;
+        assert!(before.own.len() == 1 && before.own[0].0.written > date);
+        assert_eq!((same, touched), (Proof::Nothing, Proof::Listed));
     }
 
     #[test]
@@ -452,6 +648,38 @@ mod tests {
             "x.exe",
         ] {
             assert_eq!(exe_of(icon), None, "{icon}");
+        }
+    }
+
+    /// The user finished the setup after Rubigo stopped looking. Rainmeter is "5.0.2.5423" in the
+    /// catalog and "5.0.2" in Windows.
+    #[test]
+    fn an_update_that_ends_later_is_seen() {
+        let app: App = serde_json::from_value(serde_json::json!({
+            "id": "org.example.App", "name": "App", "summary": "", "license": "MIT",
+            "homepage": "", "source_code": "", "topics": [], "installers": [{
+                "platform": crate::catalog::Platform::current(), "kind": "download",
+                "format": "installer", "url": "https://example.org/a.exe", "version": "5.0.2.5423"
+            }]
+        }))
+        .unwrap();
+        let after = |recorded: &str, listed: &str| {
+            let mut db = merge_programs(
+                &Db::default(),
+                std::slice::from_ref(&app),
+                &[program("App", "", recorded)],
+            );
+            let on_pc = [program("App", "", listed)];
+            db = merge_programs(&db, std::slice::from_ref(&app), &on_pc);
+            db.apps["org.example.App"].version.clone().unwrap()
+        };
+        assert_eq!(after("5.0.1.4000", "5.0.2"), "5.0.2.5423");
+        assert_eq!(after("5.0.1.4000", "5.0.2.5423"), "5.0.2.5423");
+        // Another build of the same version was there before: nothing says which one is there now.
+        assert_eq!(after("5.0.2.5000", "5.0.2"), "5.0.2.5000");
+        // A number of another kind proves nothing.
+        for listed in ["5.0.1", "5", "5.0", "2026.12", "5.0.3"] {
+            assert_eq!(after("5.0.1.4000", listed), "5.0.1.4000", "{listed}");
         }
     }
 
