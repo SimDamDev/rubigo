@@ -490,7 +490,9 @@ mod tests {
         key.set_string("EstimatedSize", "1").unwrap();
         let touched = read().since(&before);
         windows_registry::CURRENT_USER.remove_tree(&path).unwrap();
-        assert!(before.own.len() == 1 && before.own[0].0.written > 0);
+        // A date of Windows, in tenths of a microsecond since 1601: this one is 2024.
+        let date = 133_485_408_000_000_000;
+        assert!(before.own.len() == 1 && before.own[0].0.written > date);
         assert_eq!((same, touched), (Proof::Nothing, Proof::Listed));
     }
 

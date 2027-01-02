@@ -2834,6 +2834,49 @@ mod tests {
         assert_eq!(queue.summary().as_deref(), Some("To check: a."));
     }
 
+    #[test]
+    fn a_plain_failure_is_not_something_to_check() {
+        let ([a, _], _) = two_apps();
+        let jobs = Jobs::default();
+        let queue = Queue::new(jobs.clone());
+        let desk = Desk {
+            loaded: Arc::new(Mutex::new(Loaded::Loading)),
+            db: Arc::default(),
+            all: Arc::default(),
+            jobs: jobs.clone(),
+            toasts: Arc::default(),
+            round: queue.round.clone(),
+        };
+        for (result, text) in [
+            (Err(anyhow::anyhow!("no")), "Could not install a"),
+            (Ok(()), "a is installed"),
+        ] {
+            (jobs.lock().unwrap()).insert("a".into(), Job::running(Op::Install));
+            let failed = result.is_err();
+            run_job(&desk, &a, Op::Install, &|| {}, |_| result);
+            let jobs = jobs.lock().unwrap();
+            assert_eq!((jobs["a"].failed(), jobs["a"].unsure), (failed, false));
+            let toast = desk.toasts.lock().unwrap().pop().unwrap();
+            assert_eq!((toast.text.as_str(), toast.ok), (text, !failed));
+        }
+        assert_eq!(queue.summary(), None);
+    }
+
+    #[test]
+    fn the_app_that_runs_is_named() {
+        let (apps, _) = two_apps();
+        let mut catalog: Catalog =
+            serde_json::from_str(r#"{"schema_version": 1, "topics": [], "apps": []}"#).unwrap();
+        catalog.apps = apps.into();
+        catalog.apps[1].name = "App B".into();
+        let mut done = Job::running(Op::Install);
+        done.running = false;
+        let jobs = Mutex::new(HashMap::from([("a".to_owned(), done)]));
+        assert_eq!(running_app(&catalog, &jobs), None);
+        (jobs.lock().unwrap()).insert("b".into(), Job::running(Op::Install));
+        assert_eq!(running_app(&catalog, &jobs).as_deref(), Some("App B"));
+    }
+
     /// A window that is not on a screen. It reads the list of this computer and changes nothing.
     fn window() -> (LauncherApp, egui::Context) {
         let ctx = egui::Context::default();
