@@ -1310,6 +1310,21 @@ mod tests {
         old.run = vec![std::env::current_exe().unwrap().display().to_string()];
         let e = install(&app, inst, Some(&old), &|_| {}).unwrap_err();
         assert!(e.to_string().contains("the app is open"), "{e:#}");
+
+        // Windows names only its shortcut in the Start menu.
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("A b.lnk").display().to_string();
+        let make = "$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:LINK); \
+                    $s.TargetPath = $env:TARGET; $s.Save()";
+        let made = Command::new("powershell")
+            .args(["-NoProfile", "-Command", make])
+            .env("LINK", &link)
+            .env("TARGET", &old.run[0])
+            .status();
+        assert!(made.unwrap().success() && Path::new(&link).is_file());
+        old.run = vec!["explorer.exe".into(), link];
+        let e = install(&app, inst, Some(&old), &|_| {}).unwrap_err();
+        assert!(e.to_string().contains("the app is open"), "{e:#}");
     }
 
     #[test]
