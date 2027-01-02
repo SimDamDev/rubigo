@@ -1,6 +1,7 @@
 //! What Rubigo has to do, one app at a time: Windows refuses two setups at once.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -22,6 +23,18 @@ pub struct Job {
     pub error: Option<String>,
     /// The update failed because the app runs.
     pub in_use: bool,
+    /// Rubigo waits for the setup program of this app. Setting it ends the wait, not the program.
+    pub setup: Option<Arc<AtomicBool>>,
+    /// Ended, but nothing proves that it worked.
+    pub unsure: bool,
+}
+
+/// How a job ended.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum End {
+    Done,
+    Failed,
+    Unsure,
 }
 
 impl Job {
@@ -34,6 +47,8 @@ impl Job {
             log: Vec::new(),
             error: None,
             in_use: false,
+            setup: None,
+            unsure: false,
         }
     }
 
@@ -59,16 +74,19 @@ pub type Jobs = Arc<Mutex<HashMap<String, Job>>>;
 pub struct Round {
     pub updated: usize,
     pub failed: Vec<String>,
+    pub unsure: Vec<String>,
 }
 
 impl Round {
     /// Counts an update that just ended.
-    pub fn note(&mut self, name: &str, ok: bool) {
+    pub fn note(&mut self, name: &str, end: End) {
         // A second try replaces the first.
         self.failed.retain(|n| n != name);
-        match ok {
-            true => self.updated += 1,
-            false => self.failed.push(name.to_owned()),
+        self.unsure.retain(|n| n != name);
+        match end {
+            End::Done => self.updated += 1,
+            End::Failed => self.failed.push(name.to_owned()),
+            End::Unsure => self.unsure.push(name.to_owned()),
         }
     }
 
@@ -82,6 +100,9 @@ impl Round {
         }
         if !self.failed.is_empty() {
             parts.push(format!("Not updated: {}.", self.failed.join(", ")));
+        }
+        if !self.unsure.is_empty() {
+            parts.push(format!("To check: {}.", self.unsure.join(", ")));
         }
         (!parts.is_empty()).then(|| parts.join(" "))
     }
@@ -230,7 +251,7 @@ mod tests {
         q.push("a", Op::Update);
         q.push("b", Op::Update);
         assert!(!q.is_empty() && q.len() == 2 && q.ready());
-        q.round.lock().unwrap().note("A", true);
+        q.round.lock().unwrap().note("A", End::Done);
         assert_eq!(q.summary(), None);
         start(&mut q);
         assert!(!q.is_empty() && !q.ready());
@@ -254,10 +275,12 @@ mod tests {
     #[test]
     fn a_second_try_replaces_the_first() {
         let mut round = Round::default();
-        round.note("Audacity", false);
-        round.note("Audacity", false);
+        round.note("Audacity", End::Unsure);
+        assert_eq!(round.line().as_deref(), Some("To check: Audacity."));
+        round.note("Audacity", End::Failed);
+        round.note("Audacity", End::Failed);
         assert_eq!(round.line().as_deref(), Some("Not updated: Audacity."));
-        round.note("Audacity", true);
+        round.note("Audacity", End::Done);
         assert_eq!(round.line().as_deref(), Some("1 app updated."));
     }
 
@@ -271,6 +294,11 @@ mod tests {
         assert_eq!(
             q.round.lock().unwrap().line().as_deref(),
             Some("3 apps updated. Not updated: Audacity.")
+        );
+        q.round.lock().unwrap().unsure.push("GIMP".into());
+        assert_eq!(
+            q.round.lock().unwrap().line().as_deref(),
+            Some("3 apps updated. Not updated: Audacity. To check: GIMP.")
         );
         // Once everything is done, the next click starts a new count.
         q.retain(|_, _| false);
