@@ -2916,7 +2916,9 @@ mod tests {
                 events,
                 ..Default::default()
             };
-            let _ = ctx.run_ui(input, |ui| app.closing_question(ui.ctx()));
+            let mut out = ctx.run_ui(input, |ui| app.closing_question(ui.ctx()));
+            // Nothing is painted here.
+            out.textures_delta.clear();
         };
         for closing in [Closing::Ask, Closing::AfterThis] {
             app.closing = closing;
