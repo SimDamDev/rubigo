@@ -127,7 +127,7 @@ mod tests {
             }
         };
         let other = Mutex::new(take(&file).unwrap());
-        let e = wait_for(&file, 3, Duration::ZERO, &report).unwrap_err();
+        let e = wait_for(&file, 4, Duration::ZERO, &report).unwrap_err();
         assert!(e.to_string().contains("another Rubigo"), "{e}");
         // Said once, not at each try.
         assert_eq!(lines.lock().unwrap().len(), 1);
