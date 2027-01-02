@@ -2765,6 +2765,9 @@ mod tests {
         assert!(!answer(&mut app, &ctx, false).contains(&ViewportCommand::CancelClose));
         assert!(answer(&mut app, &ctx, true).contains(&ViewportCommand::CancelClose));
         assert_eq!(app.closing, Closing::Ask);
+        // The question stays until there is an answer.
+        assert!(answer(&mut app, &ctx, false).is_empty());
+        assert_eq!(app.closing, Closing::Ask);
         // Done before the user answered: the question goes, the window stays.
         jobs.lock().unwrap().get_mut("a").unwrap().running = false;
         assert!(answer(&mut app, &ctx, false).is_empty());
@@ -2775,6 +2778,19 @@ mod tests {
     fn close_after_this_one_waits_for_it_and_starts_nothing_else() {
         let (mut app, ctx) = window();
         let jobs = app.jobs.clone();
+        // An app that could start, if it were allowed to.
+        let (apps, _) = two_apps();
+        *app.loaded.lock().unwrap() = Loaded::Ready {
+            catalog: Catalog {
+                schema_version: 1,
+                generated: None,
+                topics: Vec::new(),
+                apps: apps.into(),
+                rubigo: None,
+                signature: None,
+            },
+            warning: None,
+        };
         app.queue.push("b", Op::Install);
         (jobs.lock().unwrap()).insert("a".into(), Job::running(Op::Install));
         app.closing = Closing::AfterThis;

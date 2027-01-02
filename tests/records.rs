@@ -118,3 +118,28 @@ fn two_rubigo_never_install_at_the_same_time() {
     assert_eq!(home.installed(), [ID]);
     assert_eq!(home.calls().len(), 2, "{:?}", home.calls());
 }
+
+/// The test holds the lock, as the Rubigo that has a window does.
+#[test]
+fn a_second_window_calls_the_first_one() {
+    let home = Home::new();
+    std::fs::create_dir_all(home.data()).unwrap();
+    let ask = home.data().join("window.ask");
+    let first = std::fs::File::create(home.data().join("window.lock")).unwrap();
+    first.try_lock().unwrap();
+    for (args, page) in [(&[][..], ""), (&["updates"], "updates")] {
+        let out = home.run("unused", args, &[]);
+        assert!(out.ok && out.text.contains("already open"), "{}", out.text);
+        assert_eq!(std::fs::read_to_string(&ask).unwrap(), page);
+        std::fs::remove_file(&ask).unwrap();
+    }
+    // Once it is closed, the next one opens its own window. There is no screen here.
+    drop(first);
+    let out = home.run("unused", &[], &[]);
+    assert!(
+        !out.ok && !out.text.contains("already open"),
+        "{}",
+        out.text
+    );
+    assert!(!ask.exists());
+}
