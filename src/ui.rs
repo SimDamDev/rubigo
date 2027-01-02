@@ -2828,6 +2828,9 @@ mod tests {
         );
         let (next, _) = next_job(&mut queue, &apps, &db, false).unwrap();
         assert_eq!(next.id, "b");
+        // The line comes once the other one is done too.
+        assert_eq!(queue.summary(), None);
+        jobs.lock().unwrap().remove("b");
         assert_eq!(queue.summary().as_deref(), Some("To check: a."));
     }
 
