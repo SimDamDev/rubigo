@@ -111,8 +111,8 @@ asks first: stay, or close after the app in progress. While a setup program is o
 names it, and **Stop waiting** lets the others go on without it. After a setup program, Rubigo looks for
 the change in the list of installed programs of Windows: without one, the app is "to check", and not said
 to be up to date. At the end, the page says what was updated and what was not. The update keeps the
-format you installed, and the files the app added to its own directory. If the app is running, the
-update stops and the installed version stays in place; **Close it and update** closes the app,
+format you installed, and the files the app added to its own directory. If the app is running, also
+as a copy in another directory, the update stops and the installed version stays in place; **Close it and update** closes the app,
 updates it and opens it again. A window that asks about unsaved work is never forced to close. Rubigo never replaces a version with an
 older one.
 

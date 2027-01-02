@@ -51,14 +51,19 @@ pub fn close_app(dir: &Path) -> Result<()> {
 
 /// Does this program run? `exe` is its full path.
 #[cfg(windows)]
-pub fn is_open(exe: &str) -> bool {
-    let dir = Path::new(exe).parent().map(|d| d.display().to_string());
-    dir.is_some_and(|dir| {
-        running(&dir)
-            .into_iter()
-            .filter_map(program)
-            .any(|p| p.to_lowercase() == exe.to_lowercase())
-    })
+fn is_open(exe: &str) -> bool {
+    // Windows also knows "C:\Program Files" as "C:\PROGRA~1": compare the real paths.
+    let real = |path: &str| {
+        let real = std::fs::canonicalize(path).ok();
+        real.map_or(path.to_lowercase(), |p| p.to_string_lossy().to_lowercase())
+    };
+    let want = real(exe);
+    let name = want.rsplit('\\').next().unwrap_or_default();
+    processes()
+        .into_iter()
+        .filter(|(_, file)| file.to_lowercase() == name)
+        .filter_map(|(pid, _)| program(pid))
+        .any(|p| real(&p) == want)
 }
 
 #[cfg(not(windows))]
@@ -69,30 +74,158 @@ pub fn close_app(_dir: &Path) -> Result<()> {
 /// The processes whose program is in `dir`.
 #[cfg(windows)]
 fn running(dir: &str) -> Vec<u32> {
+    processes()
+        .into_iter()
+        .map(|(pid, _)| pid)
+        .filter(|pid| program(*pid).is_some_and(|exe| inside(&exe, dir)))
+        .collect()
+}
+
+/// Every process, with the file name of its program.
+#[cfg(windows)]
+fn processes() -> Vec<(u32, String)> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS,
     };
-    let mut pids = Vec::new();
+    let mut all = Vec::new();
     // SAFETY: the snapshot is checked before use and closed once; `entry` has its size set.
     unsafe {
         let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if snapshot == INVALID_HANDLE_VALUE {
-            return pids;
+            return all;
         }
         let mut entry: PROCESSENTRY32W = std::mem::zeroed();
         entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
         let mut more = Process32FirstW(snapshot, &mut entry);
         while more != 0 {
-            if program(entry.th32ProcessID).is_some_and(|exe| inside(&exe, dir)) {
-                pids.push(entry.th32ProcessID);
-            }
+            all.push((entry.th32ProcessID, text(&entry.szExeFile)));
             more = Process32NextW(snapshot, &mut entry);
         }
         CloseHandle(snapshot);
     }
-    pids
+    all
+}
+
+/// A text of Windows, up to its zero.
+#[cfg(windows)]
+fn text(units: &[u16]) -> String {
+    let end = units.iter().position(|u| *u == 0).unwrap_or(units.len());
+    String::from_utf16_lossy(&units[..end])
+}
+
+/// Is the app open? `run` is the command that opens it. Gives what to tell the user; an error when
+/// nobody can know.
+#[cfg(windows)]
+pub fn open_now(run: &[String]) -> Result<Option<String>> {
+    let exe = match run {
+        [_, link] if link.to_lowercase().ends_with(".lnk") => target(link),
+        [exe, ..] => Some(exe.clone()),
+        [] => None,
+    };
+    let Some(exe) = exe else {
+        anyhow::bail!("Windows does not say which program this app is");
+    };
+    if is_open(&exe) {
+        return Ok(Some("the app is open".into()));
+    }
+    let copies: Vec<(u32, String)> = processes()
+        .into_iter()
+        .filter(|(_, name)| copy_of(name, &exe))
+        .collect();
+    // Without a window it may be a service, that always runs.
+    let shown = |pid: u32| !windows_of(&[pid]).is_empty();
+    let copy = copies.into_iter().find(|(pid, _)| shown(*pid));
+    Ok(copy.map(|(_, name)| format!("{name} is open and may be this app")))
+}
+
+/// Does the program `name` have the name of the program `exe`, or that name and more? Argus runs
+/// with more rights as "argus-admin.exe", from another directory.
+#[cfg(any(windows, test))]
+fn copy_of(name: &str, exe: &str) -> bool {
+    let stem = |path: &str| {
+        let file = path.rsplit('\\').next().unwrap_or_default().to_lowercase();
+        file.strip_suffix(".exe").map(str::to_owned)
+    };
+    let (Some(name), Some(app)) = (stem(name), stem(exe)) else {
+        return false;
+    };
+    !app.is_empty()
+        && name
+            .strip_prefix(&app)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(['-', '_', ' ']))
+}
+
+/// The program behind a shortcut.
+#[cfg(windows)]
+fn target(link: &str) -> Option<String> {
+    let exe = package_target(link).or_else(|| file_target(link))?;
+    exe.to_lowercase().ends_with(".exe").then_some(exe)
+}
+
+/// The shortcut of a Windows package names no file, only a part of the package: Windows Installer
+/// knows where that part is.
+#[cfg(windows)]
+fn package_target(link: &str) -> Option<String> {
+    use windows_sys::Win32::System::ApplicationInstallationAndServicing::{
+        INSTALLSTATE_LOCAL, MsiGetComponentPathW, MsiGetShortcutTargetW,
+    };
+    let link: Vec<u16> = link.encode_utf16().chain([0]).collect();
+    let (mut product, mut feature, mut component) = ([0u16; 39], [0u16; 39], [0u16; 39]);
+    let mut path = [0u16; 1024];
+    let mut len = path.len() as u32;
+    // SAFETY: each text has the 39 units that Windows asks for, `len` is the room in `path`, and
+    // the link ends with a zero.
+    let state = unsafe {
+        let found = MsiGetShortcutTargetW(
+            link.as_ptr(),
+            product.as_mut_ptr(),
+            feature.as_mut_ptr(),
+            component.as_mut_ptr(),
+        );
+        if found != 0 {
+            return None;
+        }
+        MsiGetComponentPathW(
+            product.as_ptr(),
+            component.as_ptr(),
+            path.as_mut_ptr(),
+            &mut len,
+        )
+    };
+    (state == INSTALLSTATE_LOCAL).then(|| text(&path))
+}
+
+/// The file that an ordinary shortcut opens.
+#[cfg(windows)]
+fn file_target(link: &str) -> Option<String> {
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+        CoUninitialize, IPersistFile, STGM_READ,
+    };
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+    use windows::core::{HSTRING, Interface};
+    let read = || -> windows::core::Result<String> {
+        let mut path = [0u16; 1024];
+        // SAFETY: `path` outlives the calls. No find data is asked for.
+        unsafe {
+            let shell: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+            let file: IPersistFile = shell.cast()?;
+            file.Load(&HSTRING::from(link), STGM_READ)?;
+            shell.GetPath(&mut path, std::ptr::null_mut(), 0)?;
+        }
+        Ok(text(&path))
+    };
+    // SAFETY: each start that worked has its end, after the last use of what it gave.
+    unsafe {
+        let started = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let path = read().ok();
+        if started.is_ok() {
+            CoUninitialize();
+        }
+        path
+    }
 }
 
 /// The full path of the program of a process.
@@ -184,6 +317,30 @@ mod tests {
         assert!(!inside(r"C:\Windows\explorer.exe", dir));
     }
 
+    #[test]
+    fn a_copy_has_the_name_of_the_app() {
+        let argus = r"C:\Program Files\Argus\argus.exe";
+        for name in ["argus.exe", "Argus-Admin.EXE", "argus_x.exe", "argus 2.exe"] {
+            assert!(copy_of(name, argus), "{name}");
+        }
+        for name in ["argus", "arguseyes.exe", "my-argus.exe", "explorer.exe", ""] {
+            assert!(!copy_of(name, argus), "{name}");
+        }
+        assert!(!copy_of("x.exe", "") && !copy_of("-x.exe", r"C:\a\.exe"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn nobody_knows_about_an_app_without_a_program() {
+        let run = |run: &[&str]| open_now(&run.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert!(run(&[]).is_err());
+        assert!(run(&["explorer.exe", r"C:\no such\link.lnk"]).is_err());
+        let exe = r"C:\no such\program of nobody.exe";
+        assert_eq!(run(&[exe]).unwrap(), None);
+        // Something else than a shortcut after the program is only an argument.
+        assert_eq!(run(&[exe, "--quiet"]).unwrap(), None);
+    }
+
     #[cfg(windows)]
     #[test]
     fn stops_a_program_without_a_window_and_no_other() {
@@ -191,8 +348,8 @@ mod tests {
         let system = std::env::var("SystemRoot").unwrap();
         let ping = Path::new(&system).join(r"System32\PING.EXE");
         let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let start = |dir: &Path| {
-            let exe = dir.join("ping.exe");
+        let start = |dir: &Path, name: &str| {
+            let exe = dir.join(name);
             std::fs::copy(&ping, &exe).unwrap();
             let mut cmd = Command::new(exe);
             crate::install::hide_console(&mut cmd);
@@ -201,9 +358,12 @@ mod tests {
                 .spawn()
                 .unwrap()
         };
-        let (mut mine, mut other) = (start(a.path()), start(b.path()));
+        let (mut mine, mut other) = (start(a.path(), "ping.exe"), start(b.path(), "ping.exe"));
         let exe = |dir: &Path| dir.join("PING.exe").display().to_string();
         assert!(is_open(&exe(a.path())));
+        // The same file, written in another way.
+        let name = a.path().file_name().unwrap();
+        assert!(is_open(&exe(&a.path().join("..").join(name))));
         close_app(a.path()).unwrap();
         assert!(!is_open(&exe(a.path())));
         assert!(is_open(&exe(b.path())));
@@ -211,5 +371,11 @@ mod tests {
         assert!(other.try_wait().unwrap().is_none());
         other.kill().unwrap();
         other.wait().unwrap();
+        // A copy of the app that has no window may be a service: it does not count as open.
+        let mut service = start(b.path(), "rubigo-test-service.exe");
+        let open = open_now(&[r"C:\no such\rubigo-test.exe".into()]);
+        service.kill().unwrap();
+        service.wait().unwrap();
+        assert_eq!(open.unwrap(), None);
     }
 }

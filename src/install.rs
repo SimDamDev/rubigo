@@ -910,8 +910,14 @@ fn install_download(
         // Without its wizard, a setup program can close the app without asking: unsaved work
         // would be lost.
         #[cfg(windows)]
-        if previous.is_some_and(|p| p.run.first().is_some_and(|exe| crate::close::is_open(exe))) {
-            bail!("the app is open: close it, then update it again");
+        if let Some(previous) = previous {
+            match crate::close::open_now(&previous.run) {
+                Ok(None) => {}
+                Ok(Some(what)) => bail!("{what}: close it, then update it again"),
+                Err(e) => report(Event::Log(format!(
+                    "Rubigo cannot tell whether the app is open: {e:#}"
+                ))),
+            }
         }
         let dir = paths::cache_dir().join("downloads");
         std::fs::create_dir_all(&dir)?;
@@ -1308,6 +1314,21 @@ mod tests {
         let mut old = installed(inst.kind.clone(), Some("1.0"));
         // This test is a program that runs.
         old.run = vec![std::env::current_exe().unwrap().display().to_string()];
+        let e = install(&app, inst, Some(&old), &|_| {}).unwrap_err();
+        assert!(e.to_string().contains("the app is open"), "{e:#}");
+
+        // Windows names only its shortcut in the Start menu.
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("A b.lnk").display().to_string();
+        let make = "$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:LINK); \
+                    $s.TargetPath = $env:TARGET; $s.Save()";
+        let made = Command::new("powershell")
+            .args(["-NoProfile", "-Command", make])
+            .env("LINK", &link)
+            .env("TARGET", &old.run[0])
+            .status();
+        assert!(made.unwrap().success() && Path::new(&link).is_file());
+        old.run = vec!["explorer.exe".into(), link];
         let e = install(&app, inst, Some(&old), &|_| {}).unwrap_err();
         assert!(e.to_string().contains("the app is open"), "{e:#}");
     }
