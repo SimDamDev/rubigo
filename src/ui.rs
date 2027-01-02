@@ -17,7 +17,7 @@ use crate::close;
 use crate::found;
 use crate::install::{self, Db, Event};
 use crate::notify::{self, Kind};
-use crate::queue::{Job, Jobs, Op, Queue};
+use crate::queue::{Job, Jobs, Op, Queue, Round};
 use crate::selfupdate;
 
 const ACCENT: Color32 = Color32::from_rgb(124, 92, 255);
@@ -301,97 +301,25 @@ impl LauncherApp {
         });
     }
 
+    fn desk(&self) -> Desk {
+        Desk {
+            loaded: self.loaded.clone(),
+            db: self.db.clone(),
+            all: self.all.clone(),
+            jobs: self.jobs.clone(),
+            toasts: self.toasts.clone(),
+            round: self.queue.round.clone(),
+        }
+    }
+
     fn start(&self, ctx: &egui::Context, app: &App, op: Op) {
-        let (loaded, all, round) = (
-            self.loaded.clone(),
-            self.all.clone(),
-            self.queue.round.clone(),
-        );
-        let (jobs, db, toasts, ctx, app) = (
-            self.jobs.clone(),
-            self.db.clone(),
-            self.toasts.clone(),
-            ctx.clone(),
-            app.clone(),
-        );
-        jobs.lock()
-            .unwrap()
-            .insert(app.id.clone(), Job::running(op));
+        let (desk, ctx, app) = (self.desk(), ctx.clone(), app.clone());
+        (desk.jobs.lock().unwrap()).insert(app.id.clone(), Job::running(op));
         std::thread::spawn(move || {
-            let report = |ev: Event| {
-                if let Some(job) = jobs.lock().unwrap().get_mut(&app.id) {
-                    match ev {
-                        Event::Log(line) => job.log.push(line),
-                        Event::Progress(p) => job.progress = p,
-                    }
-                }
-                ctx.request_repaint();
-            };
-            let result = match op {
-                Op::Install => try_install(&app, &report).map(|rec| {
-                    db.lock().unwrap().apps.insert(app.id.clone(), rec);
-                }),
-                Op::Update | Op::CloseAndUpdate => {
-                    let rec = all.lock().unwrap().apps.get(&app.id).cloned();
-                    let closed = match rec.as_ref().and_then(|r| r.dir.as_deref()) {
-                        Some(dir) if op == Op::CloseAndUpdate => close::close_app(dir),
-                        _ => Ok(()),
-                    };
-                    let reopen = op == Op::CloseAndUpdate && closed.is_ok();
-                    let done = closed.and_then(|()| try_update(&app, rec.clone(), &report));
-                    // It was open before: open it again, in its new version or in the old one.
-                    if reopen
-                        && let Some(rec) = done.as_ref().ok().or(rec.as_ref())
-                        && let Err(e) = install::launch(rec)
-                    {
-                        report(Event::Log(format!("Could not open it again: {e:#}")));
-                    }
-                    done.map(|rec| {
-                        db.lock().unwrap().apps.insert(app.id.clone(), rec);
-                    })
-                }
-                Op::Remove => {
-                    let rec = all.lock().unwrap().apps.get(&app.id).cloned();
-                    match rec {
-                        Some(rec) => try_remove(&app, &rec, &report).map(|()| {
-                            db.lock().unwrap().apps.remove(&app.id);
-                        }),
-                        None => Ok(()),
-                    }
-                }
-            };
-            let result = result.and_then(|()| db.lock().unwrap().save());
-            rescan(&loaded, &db, &all);
-            let (text, ok) = match (&result, op) {
-                (Ok(()), Op::Install) => (format!("{} is installed", app.name), true),
-                (Ok(()), Op::Update | Op::CloseAndUpdate) => {
-                    (format!("{} is up to date", app.name), true)
-                }
-                (Ok(()), Op::Remove) => (format!("{} was removed", app.name), true),
-                (Err(_), Op::Install) => (format!("Could not install {}", app.name), false),
-                (Err(_), Op::Update | Op::CloseAndUpdate) => {
-                    (format!("Could not update {}", app.name), false)
-                }
-                (Err(_), Op::Remove) => (format!("Could not remove {}", app.name), false),
-            };
-            toasts.lock().unwrap().push(Toast::new(text, ok));
-            if matches!(op, Op::Update | Op::CloseAndUpdate) {
-                round.lock().unwrap().note(&app.name, ok);
-            }
-            if let Some(job) = jobs.lock().unwrap().get_mut(&app.id) {
-                job.running = false;
-                job.progress = None;
-                if let Err(e) = result {
-                    job.log.push(format!("Error: {e:#}"));
-                    job.in_use = e.downcast_ref::<close::InUse>().is_some();
-                    job.error = Some(if job.in_use {
-                        format!("{} is open", app.name)
-                    } else {
-                        format!("{e:#}")
-                    });
-                }
-            }
-            ctx.request_repaint();
+            let repaint = || ctx.request_repaint();
+            run_job(&desk, &app, op, &repaint, |report| {
+                work(&desk, &app, op, report)
+            });
         });
     }
 
@@ -449,6 +377,101 @@ impl LauncherApp {
     fn toast(&self, text: String, ok: bool) {
         self.toasts.lock().unwrap().push(Toast::new(text, ok));
     }
+}
+
+/// What a job reads and writes. The window holds the same.
+#[derive(Clone)]
+struct Desk {
+    loaded: Arc<Mutex<Loaded>>,
+    db: Arc<Mutex<Db>>,
+    all: Arc<Mutex<Db>>,
+    jobs: Jobs,
+    toasts: Arc<Mutex<Vec<Toast>>>,
+    round: Arc<Mutex<Round>>,
+}
+
+/// Do `work` for this app, then tell the window and the queue how it ended.
+fn run_job(
+    desk: &Desk,
+    app: &App,
+    op: Op,
+    repaint: &(dyn Fn() + Sync),
+    work: impl FnOnce(install::Report) -> anyhow::Result<()>,
+) {
+    let report = |ev: Event| {
+        if let Some(job) = desk.jobs.lock().unwrap().get_mut(&app.id) {
+            match ev {
+                Event::Log(line) => job.log.push(line),
+                Event::Progress(p) => job.progress = p,
+            }
+        }
+        repaint();
+    };
+    let result = work(&report);
+    rescan(&desk.loaded, &desk.db, &desk.all);
+    let (text, ok) = match (&result, op) {
+        (Ok(()), Op::Install) => (format!("{} is installed", app.name), true),
+        (Ok(()), Op::Update | Op::CloseAndUpdate) => (format!("{} is up to date", app.name), true),
+        (Ok(()), Op::Remove) => (format!("{} was removed", app.name), true),
+        (Err(_), Op::Install) => (format!("Could not install {}", app.name), false),
+        (Err(_), Op::Update | Op::CloseAndUpdate) => {
+            (format!("Could not update {}", app.name), false)
+        }
+        (Err(_), Op::Remove) => (format!("Could not remove {}", app.name), false),
+    };
+    desk.toasts.lock().unwrap().push(Toast::new(text, ok));
+    if matches!(op, Op::Update | Op::CloseAndUpdate) {
+        desk.round.lock().unwrap().note(&app.name, ok);
+    }
+    if let Some(job) = desk.jobs.lock().unwrap().get_mut(&app.id) {
+        job.running = false;
+        job.progress = None;
+        if let Err(e) = result {
+            job.log.push(format!("Error: {e:#}"));
+            job.in_use = e.downcast_ref::<close::InUse>().is_some();
+            job.error = Some(if job.in_use {
+                format!("{} is open", app.name)
+            } else {
+                format!("{e:#}")
+            });
+        }
+    }
+    repaint();
+}
+
+/// Install, update or remove the app, and write it in the list.
+fn work(desk: &Desk, app: &App, op: Op, report: install::Report) -> anyhow::Result<()> {
+    match op {
+        Op::Install => {
+            let rec = try_install(app, report)?;
+            desk.db.lock().unwrap().apps.insert(app.id.clone(), rec);
+        }
+        Op::Update | Op::CloseAndUpdate => {
+            let rec = desk.all.lock().unwrap().apps.get(&app.id).cloned();
+            let closed = match rec.as_ref().and_then(|r| r.dir.as_deref()) {
+                Some(dir) if op == Op::CloseAndUpdate => close::close_app(dir),
+                _ => Ok(()),
+            };
+            let reopen = op == Op::CloseAndUpdate && closed.is_ok();
+            let done = closed.and_then(|()| try_update(app, rec.clone(), report));
+            // It was open before: open it again, in its new version or in the old one.
+            if reopen
+                && let Some(rec) = done.as_ref().ok().or(rec.as_ref())
+                && let Err(e) = install::launch(rec)
+            {
+                report(Event::Log(format!("Could not open it again: {e:#}")));
+            }
+            desk.db.lock().unwrap().apps.insert(app.id.clone(), done?);
+        }
+        Op::Remove => {
+            let rec = desk.all.lock().unwrap().apps.get(&app.id).cloned();
+            if let Some(rec) = rec {
+                try_remove(app, &rec, report)?;
+                desk.db.lock().unwrap().apps.remove(&app.id);
+            }
+        }
+    }
+    desk.db.lock().unwrap().save()
 }
 
 /// Try the usable installers in preference order until one succeeds.
@@ -2431,6 +2454,8 @@ fn link_allowed(url: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use egui::ViewportCommand;
+
     use super::*;
 
     /// Two apps at version 2.0 in the catalog. On this computer: the first at 2.0, the second at
@@ -2503,6 +2528,68 @@ mod tests {
         let (next, op) = next_job(&mut queue, &apps, &db, false).unwrap();
         assert_eq!((next.id.as_str(), op), ("b", Op::Update));
         assert!(queue.is_empty() && !jobs.lock().unwrap().contains_key("a"));
+    }
+
+    #[test]
+    fn a_crash_ends_its_app_and_the_next_one_starts() {
+        let ([a, b], db) = two_apps();
+        let apps = [a, b];
+        let jobs = Jobs::default();
+        let mut queue = Queue::new(jobs.clone());
+        queue.push("a", Op::Install);
+        queue.push("b", Op::Update);
+        let desk = Desk {
+            loaded: Arc::new(Mutex::new(Loaded::Loading)),
+            db: Arc::default(),
+            all: Arc::default(),
+            jobs: jobs.clone(),
+            toasts: Arc::default(),
+            round: queue.round.clone(),
+        };
+        let (app, op) = next_job(&mut queue, &apps, &db, false).unwrap();
+        (jobs.lock().unwrap()).insert(app.id.clone(), Job::running(op));
+        assert!(next_job(&mut queue, &apps, &db, false).is_none());
+        let job = std::thread::spawn(move || run_job(&desk, &app, op, &|| {}, |_| panic!("boom")));
+        let _ = job.join();
+        {
+            let jobs = jobs.lock().unwrap();
+            assert!(jobs["a"].failed(), "still running");
+            let why = jobs["a"].error.as_deref().unwrap();
+            assert!(why.contains("boom"), "{why}");
+        }
+        let (next, _) = next_job(&mut queue, &apps, &db, false).unwrap();
+        assert_eq!(next.id, "b");
+    }
+
+    /// A window that is not on a screen. It reads the list of this computer and changes nothing.
+    fn window() -> (LauncherApp, egui::Context) {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        (LauncherApp::new(&cc, "no catalog".into(), false), ctx)
+    }
+
+    /// What the window asks of the system, after the user clicked on its close button or not.
+    fn answer(app: &mut LauncherApp, ctx: &egui::Context, close: bool) -> Vec<ViewportCommand> {
+        let root = egui::ViewportId::ROOT;
+        let mut input = egui::RawInput::default();
+        if close {
+            let window = input.viewports.get_mut(&root).unwrap();
+            window.events.push(egui::ViewportEvent::Close);
+        }
+        let out = ctx.run_logic(&input, |ctx| {
+            eframe::App::logic(app, ctx, &mut eframe::Frame::_new_kittest());
+        });
+        (out.viewport_commands.get(&root).cloned()).unwrap_or_default()
+    }
+
+    #[test]
+    fn the_window_does_not_close_over_an_installation() {
+        let (mut app, ctx) = window();
+        assert!(!answer(&mut app, &ctx, true).contains(&ViewportCommand::CancelClose));
+        let jobs = app.jobs.clone();
+        (jobs.lock().unwrap()).insert("a".into(), Job::running(Op::Install));
+        assert!(!answer(&mut app, &ctx, false).contains(&ViewportCommand::CancelClose));
+        assert!(answer(&mut app, &ctx, true).contains(&ViewportCommand::CancelClose));
     }
 
     #[test]
