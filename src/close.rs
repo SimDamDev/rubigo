@@ -335,7 +335,10 @@ mod tests {
         let run = |run: &[&str]| open_now(&run.iter().map(|s| s.to_string()).collect::<Vec<_>>());
         assert!(run(&[]).is_err());
         assert!(run(&["explorer.exe", r"C:\no such\link.lnk"]).is_err());
-        assert_eq!(run(&[r"C:\no such\program of nobody.exe"]).unwrap(), None);
+        let exe = r"C:\no such\program of nobody.exe";
+        assert_eq!(run(&[exe]).unwrap(), None);
+        // Something else than a shortcut after the program is only an argument.
+        assert_eq!(run(&[exe, "--quiet"]).unwrap(), None);
     }
 
     #[cfg(windows)]
@@ -345,8 +348,8 @@ mod tests {
         let system = std::env::var("SystemRoot").unwrap();
         let ping = Path::new(&system).join(r"System32\PING.EXE");
         let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let start = |dir: &Path| {
-            let exe = dir.join("ping.exe");
+        let start = |dir: &Path, name: &str| {
+            let exe = dir.join(name);
             std::fs::copy(&ping, &exe).unwrap();
             let mut cmd = Command::new(exe);
             crate::install::hide_console(&mut cmd);
@@ -355,7 +358,7 @@ mod tests {
                 .spawn()
                 .unwrap()
         };
-        let (mut mine, mut other) = (start(a.path()), start(b.path()));
+        let (mut mine, mut other) = (start(a.path(), "ping.exe"), start(b.path(), "ping.exe"));
         let exe = |dir: &Path| dir.join("PING.exe").display().to_string();
         assert!(is_open(&exe(a.path())));
         // The same file, written in another way.
@@ -368,5 +371,11 @@ mod tests {
         assert!(other.try_wait().unwrap().is_none());
         other.kill().unwrap();
         other.wait().unwrap();
+        // A copy of the app that has no window may be a service: it does not count as open.
+        let mut service = start(b.path(), "rubigo-test-service.exe");
+        let open = open_now(&[r"C:\no such\rubigo-test.exe".into()]);
+        service.kill().unwrap();
+        service.wait().unwrap();
+        assert_eq!(open.unwrap(), None);
     }
 }
