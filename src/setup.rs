@@ -315,11 +315,21 @@ mod tests {
         assert!(!no(msi_result(Some(1603), None)));
         assert!(no(winget_result(Some(0x8A15_010C_u32 as i32))));
         assert!(!no(winget_result(Some(0x8A15_0101_u32 as i32))));
+        // winget gives the answer of Windows itself when the user refuses its permission.
+        assert!(no(winget_result(Some(0x8007_04C7_u32 as i32))));
         // Inno Setup and NSIS answer 1, 2 or 5 when the wizard is closed.
         for code in [1, 2, 5] {
             assert!(no(exe_result(code)), "{code}");
         }
         assert!(exe_result(3010).is_ok());
+    }
+
+    #[test]
+    fn a_setup_that_breaks_down_did_not_say_no() {
+        // A crash, a missing DLL, then two errors of Windows Installer.
+        for code in [0xC000_0005, 0xC000_0135, 1603, 1618] {
+            assert!(!exe_result(code).unwrap_err().is::<Stopped>(), "{code:#x}");
+        }
     }
 
     #[test]
@@ -354,7 +364,9 @@ mod tests {
     #[test]
     fn a_setup_counts_only_when_it_ends_well() {
         let run = |name| run_exe(&Path::new(r"C:\Windows\System32").join(name), true, &|_| {});
-        assert!(run("hostname.exe").unwrap());
+        // It answers 0 and installs nothing.
+        let e = run("hostname.exe").unwrap_err();
+        assert!(e.to_string().contains("no change"), "{e}");
         // Without arguments, it answers 2.
         let e = run("findstr.exe").unwrap_err();
         assert!(e.is::<Stopped>());

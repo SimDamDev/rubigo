@@ -455,6 +455,38 @@ mod tests {
         }
     }
 
+    /// The user finished the setup after Rubigo stopped looking. Rainmeter is "5.0.2.5423" in the
+    /// catalog and "5.0.2" in Windows.
+    #[test]
+    fn an_update_that_ends_later_is_seen() {
+        let app: App = serde_json::from_value(serde_json::json!({
+            "id": "org.example.App", "name": "App", "summary": "", "license": "MIT",
+            "homepage": "", "source_code": "", "topics": [], "installers": [{
+                "platform": crate::catalog::Platform::current(), "kind": "download",
+                "format": "installer", "url": "https://example.org/a.exe", "version": "5.0.2.5423"
+            }]
+        }))
+        .unwrap();
+        let after = |recorded: &str, listed: &str| {
+            let mut db = merge_programs(
+                &Db::default(),
+                std::slice::from_ref(&app),
+                &[program("App", "", recorded)],
+            );
+            let on_pc = [program("App", "", listed)];
+            db = merge_programs(&db, std::slice::from_ref(&app), &on_pc);
+            db.apps["org.example.App"].version.clone().unwrap()
+        };
+        assert_eq!(after("5.0.1.4000", "5.0.2"), "5.0.2.5423");
+        assert_eq!(after("5.0.1.4000", "5.0.2.5423"), "5.0.2.5423");
+        // Another build of the same version was there before: nothing says which one is there now.
+        assert_eq!(after("5.0.2.5000", "5.0.2"), "5.0.2.5000");
+        // A number of another kind proves nothing.
+        for listed in ["5.0.1", "5", "5.0", "2026.12", "5.0.3"] {
+            assert_eq!(after("5.0.1.4000", listed), "5.0.1.4000", "{listed}");
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn merge_adds_the_latest_copy_and_keeps_the_records() {
