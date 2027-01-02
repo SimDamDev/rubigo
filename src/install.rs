@@ -57,16 +57,32 @@ impl Db {
         Self::read(&Self::path())
     }
 
-    pub fn save(&self) -> Result<()> {
+    fn save(&self) -> Result<()> {
         std::fs::create_dir_all(paths::data_dir())?;
         self.write(&Self::path())
     }
 
+    /// Read the list again: another Rubigo may have changed it. What was read before stays when
+    /// there is no list, or a damaged one.
+    pub fn refresh(&mut self) {
+        if let Some(db) = Self::whole(&Self::path()) {
+            *self = db;
+        }
+    }
+
+    /// Change the list as it is on disk now, not as it was when it was last read.
+    pub fn change(&mut self, edit: impl FnOnce(&mut BTreeMap<String, Installed>)) -> Result<()> {
+        self.refresh();
+        edit(&mut self.apps);
+        self.save()
+    }
+
     fn read(path: &Path) -> Self {
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        Self::whole(path).unwrap_or_default()
+    }
+
+    fn whole(path: &Path) -> Option<Self> {
+        serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
     }
 
     /// Through a file next to it, so that a write that stops halfway leaves the old list whole.

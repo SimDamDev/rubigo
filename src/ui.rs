@@ -16,8 +16,9 @@ use crate::catalog::{
 use crate::close;
 use crate::found;
 use crate::install::{self, Db, Event};
+use crate::lock;
 use crate::notify::{self, Kind};
-use crate::queue::{Job, Jobs, Op, Queue};
+use crate::queue::{Job, Jobs, Op, Queue, Round};
 use crate::selfupdate;
 
 const ACCENT: Color32 = Color32::from_rgb(124, 92, 255);
@@ -118,6 +119,18 @@ enum Loaded {
     Failed(String),
 }
 
+/// The user asked to close the window.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Closing {
+    No,
+    /// Something is being installed: the window asks what to do.
+    Ask,
+    /// Close once the app in progress is done. Nothing else starts.
+    AfterThis,
+    /// Nothing stands in the way any more.
+    Now,
+}
+
 #[derive(Clone, PartialEq)]
 enum View {
     Discover,
@@ -148,6 +161,9 @@ pub struct LauncherApp {
     /// What is still to do, whatever button asked for it. One at a time: Windows refuses two
     /// setups at once.
     queue: Queue,
+    closing: Closing,
+    /// A second Rubigo was started: show this window, and the Updates page if it says so.
+    asked: Arc<Mutex<Option<bool>>>,
     /// The maturities the user chose to hide.
     hidden: HashSet<String>,
     /// The update of Rubigo itself, once started.
@@ -185,6 +201,8 @@ impl LauncherApp {
             selected: None,
             opened: false,
             queue: Queue::new(jobs),
+            closing: Closing::No,
+            asked: Arc::default(),
             hidden: HashSet::new(),
             self_job: Arc::default(),
             #[cfg(windows)]
@@ -202,6 +220,115 @@ impl LauncherApp {
             });
         }
         app
+    }
+
+    /// Show this window when another Rubigo asks for it: there is never a second one.
+    pub fn listen(&self, ctx: &egui::Context) {
+        let (asked, ctx) = (self.asked.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            loop {
+                if let Some(updates) = lock::window_asked() {
+                    *asked.lock().unwrap() = Some(updates);
+                    ctx.request_repaint();
+                }
+                std::thread::sleep(Duration::from_millis(300));
+            }
+        });
+    }
+
+    /// Rubigo downloads its own update: it closes at the end, so nothing new starts.
+    fn updates_itself(&self) -> bool {
+        (self.self_job.lock().unwrap().as_ref()).is_some_and(|j| j.running)
+    }
+
+    /// Closing during an installation would lose the rest of the queue and the result of the app
+    /// in progress: ask first.
+    fn close_or_ask(&mut self, ctx: &egui::Context) {
+        let (running, busy) = {
+            let jobs = self.jobs.lock().unwrap();
+            (
+                jobs.values().any(|j| j.running),
+                jobs.values().any(Job::busy),
+            )
+        };
+        if self.closing == Closing::AfterThis && !running {
+            self.closing = Closing::Now;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        if self.closing == Closing::Ask && !busy {
+            self.closing = Closing::No;
+        }
+        let free = self.closing == Closing::Now || !busy || self.updates_itself();
+        if !free && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            // The close button of the taskbar also works on a minimized window.
+            show_window(ctx);
+            if self.closing == Closing::No {
+                self.closing = Closing::Ask;
+            }
+        }
+    }
+
+    /// The question of `close_or_ask`, over the whole window.
+    fn closing_question(&mut self, ctx: &egui::Context) {
+        if !matches!(self.closing, Closing::Ask | Closing::AfterThis) {
+            return;
+        }
+        let id = (self.jobs.lock().unwrap().iter())
+            .find(|(_, j)| j.running)
+            .map(|(id, _)| id.clone());
+        let name = match (&*self.loaded.lock().unwrap(), id) {
+            (Loaded::Ready { catalog, .. }, Some(id)) => (catalog.apps.iter())
+                .find(|a| a.id == id)
+                .map(|a| a.name.clone()),
+            _ => None,
+        };
+        let name = name.as_deref().unwrap_or("an app");
+        let waiting = self.queue.len();
+        let shown = egui::Modal::new(egui::Id::unique("closing")).show(ctx, |ui| {
+            ui.set_width(380.0);
+            let after = self.closing == Closing::AfterThis;
+            ui.label(
+                RichText::new(match after {
+                    true => "Rubigo is about to close",
+                    false => "Rubigo is still working",
+                })
+                .font(semibold(18.0))
+                .strong(),
+            );
+            ui.add_space(4.0);
+            ui.label(match after {
+                true => format!("It closes as soon as {name} is done."),
+                false => {
+                    format!("It is working on {name}. What is cut short may have to be redone.")
+                }
+            });
+            let queue = match waiting {
+                0 => None,
+                1 => Some("1 app still waits. It is not touched if Rubigo closes.".to_owned()),
+                n => Some(format!(
+                    "{n} apps still wait. They are not touched if Rubigo closes."
+                )),
+            };
+            if let Some(line) = queue {
+                ui.label(line);
+            }
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let stay = accent_button(ui, "Keep Rubigo open").clicked();
+                let leave = !after && outline_button(ui, "Close after this one").clicked();
+                (stay, leave)
+            })
+            .inner
+        });
+        let (stay, leave) = shown.inner;
+        if leave {
+            self.closing = Closing::AfterThis;
+            ctx.request_repaint();
+        } else if stay || shown.should_close() {
+            self.closing = Closing::No;
+            ctx.request_repaint();
+        }
     }
 
     /// Read the catalog from scratch, behind a spinner.
@@ -301,97 +428,25 @@ impl LauncherApp {
         });
     }
 
+    fn desk(&self) -> Desk {
+        Desk {
+            loaded: self.loaded.clone(),
+            db: self.db.clone(),
+            all: self.all.clone(),
+            jobs: self.jobs.clone(),
+            toasts: self.toasts.clone(),
+            round: self.queue.round.clone(),
+        }
+    }
+
     fn start(&self, ctx: &egui::Context, app: &App, op: Op) {
-        let (loaded, all, round) = (
-            self.loaded.clone(),
-            self.all.clone(),
-            self.queue.round.clone(),
-        );
-        let (jobs, db, toasts, ctx, app) = (
-            self.jobs.clone(),
-            self.db.clone(),
-            self.toasts.clone(),
-            ctx.clone(),
-            app.clone(),
-        );
-        jobs.lock()
-            .unwrap()
-            .insert(app.id.clone(), Job::running(op));
+        let (desk, ctx, app) = (self.desk(), ctx.clone(), app.clone());
+        (desk.jobs.lock().unwrap()).insert(app.id.clone(), Job::running(op));
         std::thread::spawn(move || {
-            let report = |ev: Event| {
-                if let Some(job) = jobs.lock().unwrap().get_mut(&app.id) {
-                    match ev {
-                        Event::Log(line) => job.log.push(line),
-                        Event::Progress(p) => job.progress = p,
-                    }
-                }
-                ctx.request_repaint();
-            };
-            let result = match op {
-                Op::Install => try_install(&app, &report).map(|rec| {
-                    db.lock().unwrap().apps.insert(app.id.clone(), rec);
-                }),
-                Op::Update | Op::CloseAndUpdate => {
-                    let rec = all.lock().unwrap().apps.get(&app.id).cloned();
-                    let closed = match rec.as_ref().and_then(|r| r.dir.as_deref()) {
-                        Some(dir) if op == Op::CloseAndUpdate => close::close_app(dir),
-                        _ => Ok(()),
-                    };
-                    let reopen = op == Op::CloseAndUpdate && closed.is_ok();
-                    let done = closed.and_then(|()| try_update(&app, rec.clone(), &report));
-                    // It was open before: open it again, in its new version or in the old one.
-                    if reopen
-                        && let Some(rec) = done.as_ref().ok().or(rec.as_ref())
-                        && let Err(e) = install::launch(rec)
-                    {
-                        report(Event::Log(format!("Could not open it again: {e:#}")));
-                    }
-                    done.map(|rec| {
-                        db.lock().unwrap().apps.insert(app.id.clone(), rec);
-                    })
-                }
-                Op::Remove => {
-                    let rec = all.lock().unwrap().apps.get(&app.id).cloned();
-                    match rec {
-                        Some(rec) => try_remove(&app, &rec, &report).map(|()| {
-                            db.lock().unwrap().apps.remove(&app.id);
-                        }),
-                        None => Ok(()),
-                    }
-                }
-            };
-            let result = result.and_then(|()| db.lock().unwrap().save());
-            rescan(&loaded, &db, &all);
-            let (text, ok) = match (&result, op) {
-                (Ok(()), Op::Install) => (format!("{} is installed", app.name), true),
-                (Ok(()), Op::Update | Op::CloseAndUpdate) => {
-                    (format!("{} is up to date", app.name), true)
-                }
-                (Ok(()), Op::Remove) => (format!("{} was removed", app.name), true),
-                (Err(_), Op::Install) => (format!("Could not install {}", app.name), false),
-                (Err(_), Op::Update | Op::CloseAndUpdate) => {
-                    (format!("Could not update {}", app.name), false)
-                }
-                (Err(_), Op::Remove) => (format!("Could not remove {}", app.name), false),
-            };
-            toasts.lock().unwrap().push(Toast::new(text, ok));
-            if matches!(op, Op::Update | Op::CloseAndUpdate) {
-                round.lock().unwrap().note(&app.name, ok);
-            }
-            if let Some(job) = jobs.lock().unwrap().get_mut(&app.id) {
-                job.running = false;
-                job.progress = None;
-                if let Err(e) = result {
-                    job.log.push(format!("Error: {e:#}"));
-                    job.in_use = e.downcast_ref::<close::InUse>().is_some();
-                    job.error = Some(if job.in_use {
-                        format!("{} is open", app.name)
-                    } else {
-                        format!("{e:#}")
-                    });
-                }
-            }
-            ctx.request_repaint();
+            let repaint = || ctx.request_repaint();
+            run_job(&desk, &app, op, &repaint, |report| {
+                work(&desk, &app, op, report)
+            });
         });
     }
 
@@ -406,8 +461,11 @@ impl LauncherApp {
                 }
                 ctx.request_repaint();
             };
-            let result = selfupdate::fetch(crate::paths::cache_dir(), &file, &version, &report)
-                .and_then(|setup| selfupdate::run_setup(&setup));
+            let result = caught(|| {
+                let cache = crate::paths::cache_dir();
+                let setup = selfupdate::fetch(cache, &file, &version, &report)?;
+                selfupdate::run_setup(&setup)
+            });
             match result {
                 Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
                 Err(e) => {
@@ -449,6 +507,134 @@ impl LauncherApp {
     fn toast(&self, text: String, ok: bool) {
         self.toasts.lock().unwrap().push(Toast::new(text, ok));
     }
+}
+
+/// What a job reads and writes. The window holds the same.
+#[derive(Clone)]
+struct Desk {
+    loaded: Arc<Mutex<Loaded>>,
+    db: Arc<Mutex<Db>>,
+    all: Arc<Mutex<Db>>,
+    jobs: Jobs,
+    toasts: Arc<Mutex<Vec<Toast>>>,
+    round: Arc<Mutex<Round>>,
+}
+
+/// A crash of `work` is a failure like another: what waits for its end must not wait forever.
+fn caught<T>(work: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_else(|crash| {
+        let why = (crash.downcast_ref::<&str>().copied())
+            .or_else(|| crash.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("no reason given");
+        Err(anyhow::anyhow!("Rubigo itself made an error: {why}"))
+    })
+}
+
+/// Do `work` for this app, then tell the window and the queue how it ended.
+fn run_job(
+    desk: &Desk,
+    app: &App,
+    op: Op,
+    repaint: &(dyn Fn() + Sync),
+    work: impl FnOnce(install::Report) -> anyhow::Result<()>,
+) {
+    let report = |ev: Event| {
+        if let Some(job) = desk.jobs.lock().unwrap().get_mut(&app.id) {
+            match ev {
+                Event::Log(line) => job.log.push(line),
+                Event::Progress(p) => job.progress = p,
+            }
+        }
+        repaint();
+    };
+    let result = caught(|| work(&report));
+    let _ = caught(|| {
+        rescan(&desk.loaded, &desk.db, &desk.all);
+        Ok(())
+    });
+    let (text, ok) = match (&result, op) {
+        (Ok(()), Op::Install) => (format!("{} is installed", app.name), true),
+        (Ok(()), Op::Update | Op::CloseAndUpdate) => (format!("{} is up to date", app.name), true),
+        (Ok(()), Op::Remove) => (format!("{} was removed", app.name), true),
+        (Err(_), Op::Install) => (format!("Could not install {}", app.name), false),
+        (Err(_), Op::Update | Op::CloseAndUpdate) => {
+            (format!("Could not update {}", app.name), false)
+        }
+        (Err(_), Op::Remove) => (format!("Could not remove {}", app.name), false),
+    };
+    desk.toasts.lock().unwrap().push(Toast::new(text, ok));
+    if matches!(op, Op::Update | Op::CloseAndUpdate) {
+        desk.round.lock().unwrap().note(&app.name, ok);
+    }
+    if let Some(job) = desk.jobs.lock().unwrap().get_mut(&app.id) {
+        job.running = false;
+        job.progress = None;
+        if let Err(e) = result {
+            job.log.push(format!("Error: {e:#}"));
+            job.in_use = e.downcast_ref::<close::InUse>().is_some();
+            job.error = Some(if job.in_use {
+                format!("{} is open", app.name)
+            } else {
+                format!("{e:#}")
+            });
+        }
+    }
+    repaint();
+}
+
+/// Install, update or remove the app, and write it in the list.
+fn work(desk: &Desk, app: &App, op: Op, report: install::Report) -> anyhow::Result<()> {
+    // Ten minutes at most, as for another setup of Windows.
+    let _lock = lock::installing(300, Duration::from_secs(2), report)?;
+    // Another Rubigo may have done it meanwhile.
+    desk.db.lock().unwrap().refresh();
+    rescan(&desk.loaded, &desk.db, &desk.all);
+    if done(app, op, &desk.all.lock().unwrap()) {
+        return Ok(());
+    }
+    match op {
+        Op::Install => {
+            let rec = try_install(app, report)?;
+            desk.db.lock().unwrap().change(|apps| {
+                apps.insert(app.id.clone(), rec);
+            })
+        }
+        Op::Update | Op::CloseAndUpdate => {
+            let rec = desk.all.lock().unwrap().apps.get(&app.id).cloned();
+            let closed = match rec.as_ref().and_then(|r| r.dir.as_deref()) {
+                Some(dir) if op == Op::CloseAndUpdate => close::close_app(dir),
+                _ => Ok(()),
+            };
+            let reopen = op == Op::CloseAndUpdate && closed.is_ok();
+            let done = closed.and_then(|()| try_update(app, rec.clone(), report));
+            // It was open before: open it again, in its new version or in the old one.
+            if reopen
+                && let Some(rec) = done.as_ref().ok().or(rec.as_ref())
+                && let Err(e) = install::launch(rec)
+            {
+                report(Event::Log(format!("Could not open it again: {e:#}")));
+            }
+            let rec = done?;
+            desk.db.lock().unwrap().change(|apps| {
+                apps.insert(app.id.clone(), rec);
+            })
+        }
+        Op::Remove => {
+            let rec = desk.all.lock().unwrap().apps.get(&app.id).cloned();
+            if let Some(rec) = rec {
+                try_remove(app, &rec, report)?;
+            }
+            desk.db.lock().unwrap().change(|apps| {
+                apps.remove(&app.id);
+            })
+        }
+    }
+}
+
+/// Bring the window back to the front, also from the taskbar.
+fn show_window(ctx: &egui::Context) {
+    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
 }
 
 /// Try the usable installers in preference order until one succeeds.
@@ -701,11 +887,21 @@ fn card_stroke(v: &egui::Visuals) -> Color32 {
 impl eframe::App for LauncherApp {
     /// Also called while the window is minimized, when `ui` is not: the queue must go on.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let asked = self.asked.lock().unwrap().take();
+        if let Some(updates) = asked {
+            show_window(ctx);
+            if updates {
+                self.view = View::Updates;
+                self.query.clear();
+                self.selected = None;
+            }
+        }
+        self.close_or_ask(ctx);
         if self.queue.is_empty() {
             return;
         }
-        // Rubigo closes at the end of its own update.
-        let held = (self.self_job.lock().unwrap().as_ref()).is_some_and(|j| j.running);
+        let closing = matches!(self.closing, Closing::AfterThis | Closing::Now);
+        let held = closing || self.updates_itself();
         let next = match &*self.loaded.lock().unwrap() {
             Loaded::Ready { catalog, .. } => {
                 let db = self.all.lock().unwrap();
@@ -729,6 +925,7 @@ impl eframe::App for LauncherApp {
             }
         }
         let ctx = ui.ctx().clone();
+        self.closing_question(&ctx);
         let mut want_reload = false;
         let mut want_check = false;
 
@@ -2431,6 +2628,8 @@ fn link_allowed(url: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use egui::ViewportCommand;
+
     use super::*;
 
     /// Two apps at version 2.0 in the catalog. On this computer: the first at 2.0, the second at
@@ -2503,6 +2702,158 @@ mod tests {
         let (next, op) = next_job(&mut queue, &apps, &db, false).unwrap();
         assert_eq!((next.id.as_str(), op), ("b", Op::Update));
         assert!(queue.is_empty() && !jobs.lock().unwrap().contains_key("a"));
+    }
+
+    #[test]
+    fn a_crash_ends_its_app_and_the_next_one_starts() {
+        let ([a, b], db) = two_apps();
+        let apps = [a, b];
+        let jobs = Jobs::default();
+        let mut queue = Queue::new(jobs.clone());
+        queue.push("a", Op::Install);
+        queue.push("b", Op::Update);
+        let desk = Desk {
+            loaded: Arc::new(Mutex::new(Loaded::Loading)),
+            db: Arc::default(),
+            all: Arc::default(),
+            jobs: jobs.clone(),
+            toasts: Arc::default(),
+            round: queue.round.clone(),
+        };
+        let (app, op) = next_job(&mut queue, &apps, &db, false).unwrap();
+        (jobs.lock().unwrap()).insert(app.id.clone(), Job::running(op));
+        assert!(next_job(&mut queue, &apps, &db, false).is_none());
+        let job = std::thread::spawn(move || run_job(&desk, &app, op, &|| {}, |_| panic!("boom")));
+        let _ = job.join();
+        {
+            let jobs = jobs.lock().unwrap();
+            assert!(jobs["a"].failed(), "still running");
+            let why = jobs["a"].error.as_deref().unwrap();
+            assert!(why.contains("boom"), "{why}");
+        }
+        let (next, _) = next_job(&mut queue, &apps, &db, false).unwrap();
+        assert_eq!(next.id, "b");
+    }
+
+    /// A window that is not on a screen. It reads the list of this computer and changes nothing.
+    fn window() -> (LauncherApp, egui::Context) {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        (LauncherApp::new(&cc, "no catalog".into(), false), ctx)
+    }
+
+    /// What the window asks of the system, after the user clicked on its close button or not.
+    fn answer(app: &mut LauncherApp, ctx: &egui::Context, close: bool) -> Vec<ViewportCommand> {
+        let root = egui::ViewportId::ROOT;
+        let mut input = egui::RawInput::default();
+        if close {
+            let window = input.viewports.get_mut(&root).unwrap();
+            window.events.push(egui::ViewportEvent::Close);
+        }
+        let out = ctx.run_logic(&input, |ctx| {
+            eframe::App::logic(app, ctx, &mut eframe::Frame::_new_kittest());
+        });
+        (out.viewport_commands.get(&root).cloned()).unwrap_or_default()
+    }
+
+    #[test]
+    fn the_window_does_not_close_over_an_installation() {
+        let (mut app, ctx) = window();
+        assert!(!answer(&mut app, &ctx, true).contains(&ViewportCommand::CancelClose));
+        let jobs = app.jobs.clone();
+        (jobs.lock().unwrap()).insert("a".into(), Job::running(Op::Install));
+        assert!(!answer(&mut app, &ctx, false).contains(&ViewportCommand::CancelClose));
+        assert!(answer(&mut app, &ctx, true).contains(&ViewportCommand::CancelClose));
+        assert_eq!(app.closing, Closing::Ask);
+        // The question stays until there is an answer.
+        assert!(answer(&mut app, &ctx, false).is_empty());
+        assert_eq!(app.closing, Closing::Ask);
+        // Done before the user answered: the question goes, the window stays.
+        jobs.lock().unwrap().get_mut("a").unwrap().running = false;
+        assert!(answer(&mut app, &ctx, false).is_empty());
+        assert_eq!(app.closing, Closing::No);
+    }
+
+    #[test]
+    fn close_after_this_one_waits_for_it_and_starts_nothing_else() {
+        let (mut app, ctx) = window();
+        let jobs = app.jobs.clone();
+        // An app that could start, if it were allowed to.
+        let (apps, _) = two_apps();
+        *app.loaded.lock().unwrap() = Loaded::Ready {
+            catalog: Catalog {
+                schema_version: 1,
+                generated: None,
+                topics: Vec::new(),
+                apps: apps.into(),
+                rubigo: None,
+                signature: None,
+            },
+            warning: None,
+        };
+        app.queue.push("b", Op::Install);
+        (jobs.lock().unwrap()).insert("a".into(), Job::running(Op::Install));
+        app.closing = Closing::AfterThis;
+        assert!(answer(&mut app, &ctx, false).is_empty());
+        // A second click on the close button does not cut it short.
+        assert!(answer(&mut app, &ctx, true).contains(&ViewportCommand::CancelClose));
+        assert_eq!(app.closing, Closing::AfterThis);
+        jobs.lock().unwrap().get_mut("a").unwrap().running = false;
+        assert_eq!(answer(&mut app, &ctx, false), [ViewportCommand::Close]);
+        assert!(answer(&mut app, &ctx, true).is_empty());
+        assert_eq!(app.queue.len(), 1);
+    }
+
+    /// Its setup program waits for the window to close, whatever was asked since.
+    #[test]
+    fn rubigo_closes_for_its_own_update() {
+        let (mut app, ctx) = window();
+        *app.self_job.lock().unwrap() = Some(Job::running(Op::Update));
+        app.queue.push("a", Op::Install);
+        assert!(answer(&mut app, &ctx, true).is_empty());
+    }
+
+    #[test]
+    fn a_second_rubigo_brings_the_window_back() {
+        let (mut app, ctx) = window();
+        for (updates, view) in [(false, View::Installed), (true, View::Updates)] {
+            app.view = View::Installed;
+            *app.asked.lock().unwrap() = Some(updates);
+            let back = [ViewportCommand::Minimized(false), ViewportCommand::Focus];
+            assert_eq!(answer(&mut app, &ctx, false), back);
+            assert!(app.view == view);
+            assert!(answer(&mut app, &ctx, false).is_empty());
+        }
+    }
+
+    /// The question is drawn, and its keys answer it.
+    #[test]
+    fn escape_keeps_the_window_open() {
+        let (mut app, ctx) = window();
+        (app.jobs.lock().unwrap()).insert("a".into(), Job::running(Op::Install));
+        let draw = |app: &mut LauncherApp, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| app.closing_question(ui.ctx()));
+            // Nothing is painted here.
+            out.textures_delta.clear();
+        };
+        for closing in [Closing::Ask, Closing::AfterThis] {
+            app.closing = closing;
+            draw(&mut app, Vec::new());
+            assert_eq!(app.closing, closing);
+            let escape = egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            };
+            draw(&mut app, vec![escape]);
+            assert_eq!(app.closing, Closing::No);
+        }
     }
 
     #[test]
