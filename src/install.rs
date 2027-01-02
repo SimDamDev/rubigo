@@ -910,8 +910,14 @@ fn install_download(
         // Without its wizard, a setup program can close the app without asking: unsaved work
         // would be lost.
         #[cfg(windows)]
-        if previous.is_some_and(|p| p.run.first().is_some_and(|exe| crate::close::is_open(exe))) {
-            bail!("the app is open: close it, then update it again");
+        if let Some(previous) = previous {
+            match crate::close::open_now(&previous.run) {
+                Ok(None) => {}
+                Ok(Some(what)) => bail!("{what}: close it, then update it again"),
+                Err(e) => report(Event::Log(format!(
+                    "Rubigo cannot tell whether the app is open: {e:#}"
+                ))),
+            }
         }
         let dir = paths::cache_dir().join("downloads");
         std::fs::create_dir_all(&dir)?;
